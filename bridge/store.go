@@ -1,0 +1,483 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+)
+
+// Message status. Incoming messages use statusUnread or statusRead.
+const (
+	statusFailed    = -1
+	statusPending   = 0
+	statusUnread    = 0
+	statusSent      = 1
+	statusDelivered = 2
+	statusRead      = 3
+)
+
+// Message kinds. Plain text has none.
+const (
+	kindImage    = "image"
+	kindSticker  = "sticker"
+	kindRevoked  = "revoked"
+	kindVideo    = "video"
+	kindDocument = "document"
+)
+
+type Msg struct {
+	ID     string `json:"id"`
+	FromMe bool   `json:"from_me"`
+	TS     int64  `json:"ts"`
+	Text   string `json:"text"`
+	Status int    `json:"status"`
+	Kind   string `json:"kind,omitempty"`
+	W      int    `json:"w,omitempty"`
+	H      int    `json:"h,omitempty"`
+	File   string `json:"file,omitempty"`  // the downloaded media
+	Thumb  string `json:"thumb,omitempty"` // a small preview, until File arrives
+	Edited bool   `json:"edited,omitempty"`
+	// A document's caption; its Text is the file name.
+	Caption string `json:"caption,omitempty"`
+	// File size in bytes, for videos and documents.
+	Size int64 `json:"size,omitempty"`
+	// The message this one replies to.
+	QuoteID     string `json:"quote_id,omitempty"`
+	QuoteText   string `json:"quote_text,omitempty"`
+	QuoteFromMe bool   `json:"quote_from_me,omitempty"`
+	Forwarded   bool   `json:"forwarded,omitempty"`
+	QuoteName   string `json:"quote_name,omitempty"`
+	// Who sent an incoming group message.
+	Sender     string `json:"sender,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	// Names tagged in the text, each shown there as "@Name".
+	Mentions []string `json:"mentions,omitempty"`
+
+	media     []byte // the serialized media message, to download it later
+	thumbData []byte // the preview WhatsApp embeds in the message
+}
+
+type Chat struct {
+	JID        string `json:"jid"`
+	Name       string `json:"name"`
+	LastTS     int64  `json:"last_ts"`
+	LastText   string `json:"last_text"`
+	LastKind   string `json:"last_kind"`
+	LastFromMe bool   `json:"last_from_me"`
+	LastStatus int    `json:"last_status"`
+	LastSender string `json:"last_sender"`
+	Unread     int    `json:"unread"`
+	Pinned     bool   `json:"pinned"`
+	Archived   bool   `json:"archived"`
+	// Marked unread by hand, with no unread message.
+	MarkedUnread bool `json:"marked_unread"`
+	// Someone wrote last and seems to wait for an answer (see needsReply).
+	NeedsReply bool `json:"needs_reply,omitempty"`
+	// The profile or group picture on disk, if any.
+	Avatar   string `json:"avatar,omitempty"`
+	avatarID string
+	avatarAt int64 // when the picture was last checked
+}
+
+// Store keeps 1:1 chats and their messages. WhatsApp itself keeps no history for a linked device.
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS chats (
+	jid TEXT PRIMARY KEY,
+	name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS messages (
+	chat TEXT NOT NULL,
+	id TEXT NOT NULL,
+	from_me INTEGER NOT NULL,
+	ts INTEGER NOT NULL,
+	text TEXT NOT NULL,
+	status INTEGER NOT NULL,
+	PRIMARY KEY (chat, id)
+);
+CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages (chat, ts);
+`
+
+// Columns added after the first release; adding one twice fails harmlessly.
+var migrations = []string{
+	`ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN media BLOB`,
+	`ALTER TABLE messages ADD COLUMN w INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN h INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN file TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN thumb TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN quote_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN quote_text TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN quote_from_me INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE chats ADD COLUMN marked_unread INTEGER NOT NULL DEFAULT 0`,
+	`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+	`ALTER TABLE messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN quote_name TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE chats ADD COLUMN avatar TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE chats ADD COLUMN avatar_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE chats ADD COLUMN avatar_at INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN caption TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN size INTEGER NOT NULL DEFAULT 0`,
+	`CREATE INDEX IF NOT EXISTS messages_unread ON messages (chat) WHERE from_me = 0 AND status = 0`,
+	`CREATE TABLE IF NOT EXISTS scheduled (
+		id TEXT PRIMARY KEY,
+		chat TEXT NOT NULL,
+		text TEXT NOT NULL,
+		reply TEXT NOT NULL DEFAULT '',
+		mentions TEXT NOT NULL DEFAULT '',
+		at INTEGER NOT NULL,
+		state TEXT NOT NULL,
+		msg_id TEXT NOT NULL DEFAULT ''
+	)`,
+	`ALTER TABLE scheduled ADD COLUMN files TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE scheduled ADD COLUMN part INTEGER NOT NULL DEFAULT 0`,
+}
+
+func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		return nil, err
+	}
+	for _, m := range migrations {
+		if _, err := db.ExecContext(ctx, m); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return nil, err
+		}
+	}
+	st := &Store{db}
+	if err := st.englishLabels(ctx); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// englishLabels rewords, once, the labels older versions stored in Indonesian: calls, voice
+// messages, locations, contacts and quotes of media.
+func (s *Store) englishLabels(ctx context.Context) error {
+	if s.Meta(ctx, "labels") == "en" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`UPDATE messages SET
+			text = CASE text
+				WHEN 'Panggilan suara' THEN 'Voice call' WHEN 'Panggilan video' THEN 'Video call'
+				WHEN 'Panggilan suara tak terjawab' THEN 'Missed voice call' WHEN 'Panggilan video tak terjawab' THEN 'Missed video call'
+				WHEN 'Panggilan suara ditolak' THEN 'Declined voice call' WHEN 'Panggilan video ditolak' THEN 'Declined video call'
+				ELSE text END,
+			caption = CASE caption
+				WHEN 'Tidak dijawab' THEN 'No answer' WHEN 'Ditolak' THEN 'Declined' WHEN 'Gagal' THEN 'Failed'
+				WHEN 'Dijawab di perangkat lain' THEN 'Answered on another device'
+				ELSE caption END
+			WHERE kind = 'call'`,
+		`UPDATE messages SET text = CASE text WHEN '[Pesan suara]' THEN '[Voice message]' WHEN '[Lokasi]' THEN '[Location]' ELSE text END
+			WHERE text IN ('[Pesan suara]', '[Lokasi]')`,
+		`UPDATE messages SET text = '[Contact]' || substr(text, 9) WHERE text LIKE '[Kontak]%'`,
+		`UPDATE messages SET text = 'Document' WHERE kind = 'document' AND text = 'Dokumen'`,
+		`UPDATE messages SET quote_text = CASE
+				WHEN quote_text = 'Foto' THEN 'Photo' WHEN quote_text = 'Stiker' THEN 'Sticker'
+				WHEN quote_text = 'Pesan suara' THEN 'Voice message' WHEN quote_text = 'Dokumen' THEN 'Document'
+				WHEN quote_text LIKE 'Foto · %' THEN 'Photo' || substr(quote_text, 5)
+				WHEN quote_text LIKE 'Dokumen · %' THEN 'Document' || substr(quote_text, 8)
+				ELSE quote_text END
+			WHERE quote_text IN ('Foto', 'Stiker', 'Pesan suara', 'Dokumen') OR quote_text LIKE 'Foto · %' OR quote_text LIKE 'Dokumen · %'`,
+		`INSERT INTO meta (k, v) VALUES ('labels', 'en') ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const msgCols = `id, from_me, ts, text, status, kind, w, h, file, thumb, edited, quote_id, quote_text, quote_from_me, forwarded,
+	quote_name, sender, sender_name, mentions, caption, size`
+
+func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
+	var m Msg
+	var mentions string
+	err := row.Scan(&m.ID, &m.FromMe, &m.TS, &m.Text, &m.Status, &m.Kind, &m.W, &m.H, &m.File, &m.Thumb, &m.Edited,
+		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size)
+	if mentions != "" {
+		m.Mentions = strings.Split(mentions, "\n")
+	}
+	return m, err
+}
+
+// Insert adds a message once; a repeated ID (history sync replays) changes nothing.
+func (s *Store) Insert(ctx context.Context, chat string, m Msg) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO messages (chat, id, from_me, ts, text, status, kind, media, w, h, thumb, file,
+			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.media, m.W, m.H, m.Thumb, m.File,
+		m.QuoteID, m.QuoteText, m.QuoteFromMe, m.Forwarded, m.QuoteName, m.Sender, m.SenderName, strings.Join(m.Mentions, "\n"), m.Caption, m.Size)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, nil
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO chats (jid) VALUES (?)`, chat)
+	return true, err
+}
+
+func (s *Store) SetName(ctx context.Context, chat, name string) error {
+	if name == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE chats SET name = ? WHERE jid = ?`, name, chat)
+	return err
+}
+
+// Edit rewrites a message's text after an edit.
+func (s *Store) Edit(ctx context.Context, chat, id, text string) (*Msg, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET text = ?, edited = 1 WHERE chat = ? AND id = ?`, text, chat, id); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, id)
+}
+
+// Revoke empties a message deleted for everyone.
+func (s *Store) Revoke(ctx context.Context, chat, id string) (*Msg, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET text = '', kind = ?, media = NULL, file = '', thumb = ''
+		WHERE chat = ? AND id = ?`, kindRevoked, chat, id); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, id)
+}
+
+// SetMedia stores a sent message's media proto once its upload is done, for forwarding and replies.
+func (s *Store) SetMedia(ctx context.Context, chat, id string, media []byte) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET media = ? WHERE chat = ? AND id = ?`, media, chat, id)
+	return err
+}
+
+func (s *Store) SetFile(ctx context.Context, chat, id, file string) (*Msg, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET file = ? WHERE chat = ? AND id = ?`, file, chat, id); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, id)
+}
+
+// Media returns a media message's kind, serialized proto and mimetype-free details.
+func (s *Store) Media(ctx context.Context, chat, id string) (kind string, media []byte, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT kind, media FROM messages WHERE chat = ? AND id = ?`, chat, id).Scan(&kind, &media)
+	return
+}
+
+// SetStatus raises an outgoing message's status. Receipts can arrive out of order, so it never lowers it.
+func (s *Store) SetStatus(ctx context.Context, chat, id string, status int) (*Msg, error) {
+	q := `UPDATE messages SET status = MAX(status, ?) WHERE chat = ? AND id = ? AND status >= 0`
+	if status == statusFailed {
+		q = `UPDATE messages SET status = ? WHERE chat = ? AND id = ?`
+	}
+	if _, err := s.db.ExecContext(ctx, q, status, chat, id); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, id)
+}
+
+func (s *Store) Get(ctx context.Context, chat, id string) (*Msg, error) {
+	m, err := scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat = ? AND id = ?`, chat, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return &m, err
+}
+
+// Recent returns the newest `limit` messages of a chat, oldest first.
+func (s *Store) Recent(ctx context.Context, chat string, limit int) ([]Msg, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM
+		(SELECT rowid AS r, * FROM messages WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT ?) ORDER BY ts, r`, chat, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Msg{}
+	for rows.Next() {
+		m, err := scanMsg(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// Unread lists the incoming messages not yet read in a chat, by sender ("" in a 1:1 chat).
+func (s *Store) Unread(ctx context.Context, chat string) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, sender FROM messages WHERE chat = ? AND from_me = 0 AND status = ?`, chat, statusUnread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var id, sender string
+		if err := rows.Scan(&id, &sender); err != nil {
+			return nil, err
+		}
+		out[sender] = append(out[sender], id)
+	}
+	return out, rows.Err()
+}
+
+// SetChatName stores a chat's name, creating the chat row so the name is ready for its first message.
+func (s *Store) SetChatName(ctx context.Context, chat, name string) error {
+	if name == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO chats (jid, name) VALUES (?, ?) ON CONFLICT (jid) DO UPDATE SET name = excluded.name`, chat, name)
+	return err
+}
+
+func (s *Store) MarkRead(ctx context.Context, chat string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET status = ? WHERE chat = ? AND from_me = 0 AND status = ?`, statusRead, chat, statusUnread)
+	if err == nil {
+		_, err = s.db.ExecContext(ctx, `UPDATE chats SET marked_unread = 0 WHERE jid = ?`, chat)
+	}
+	return err
+}
+
+// SetFlag sets a chat's pinned (as the pin time, 0 for none), archived or marked_unread column.
+func (s *Store) SetFlag(ctx context.Context, chat, col string, v int64) error {
+	switch col {
+	case "pinned", "archived", "marked_unread":
+	default:
+		panic("unknown chat flag " + col)
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE chats SET `+col+` = ? WHERE jid = ?`, v, chat)
+	return err
+}
+
+// DeleteUpTo deletes a chat's messages sent at or before `ts` (all of them when ts is 0) and
+// returns the media files they held.
+func (s *Store) DeleteUpTo(ctx context.Context, chat string, ts int64) ([]string, error) {
+	if ts <= 0 {
+		ts = 1 << 62
+	}
+	files, err := s.files(ctx, `chat = ? AND ts <= ?`, chat, ts)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM messages WHERE chat = ? AND ts <= ?`, chat, ts)
+	return files, err
+}
+
+// DeleteMsg deletes one message and returns its media files.
+func (s *Store) DeleteMsg(ctx context.Context, chat, id string) ([]string, error) {
+	files, err := s.files(ctx, `chat = ? AND id = ?`, chat, id)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM messages WHERE chat = ? AND id = ?`, chat, id)
+	return files, err
+}
+
+func (s *Store) files(ctx context.Context, where string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT file, thumb FROM messages WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var f, t string
+		if err := rows.Scan(&f, &t); err != nil {
+			return nil, err
+		}
+		for _, p := range []string{f, t} {
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// Last returns a chat's newest message, for app state patches that name it.
+func (s *Store) Last(ctx context.Context, chat string) (*Msg, error) {
+	m, err := scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT 1`, chat))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return &m, err
+}
+
+// MediaRow returns what forwarding a message needs: its kind, media proto, size, text and file.
+func (s *Store) MediaRow(ctx context.Context, chat, id string) (m Msg, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT kind, media, w, h, text, file, thumb FROM messages WHERE chat = ? AND id = ?`, chat, id).
+		Scan(&m.Kind, &m.media, &m.W, &m.H, &m.Text, &m.File, &m.Thumb)
+	return
+}
+
+// SetAvatar records a chat's picture check: the file and picture ID ("" for none).
+func (s *Store) SetAvatar(ctx context.Context, chat, file, id string, at int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE chats SET avatar = ?, avatar_id = ?, avatar_at = ? WHERE jid = ?`, file, id, at, chat)
+	return err
+}
+
+// Avatar returns a chat's picture file and ID.
+func (s *Store) Avatar(ctx context.Context, chat string) (file, id string) {
+	_ = s.db.QueryRowContext(ctx, `SELECT avatar, avatar_id FROM chats WHERE jid = ?`, chat).Scan(&file, &id)
+	return
+}
+
+func (s *Store) Meta(ctx context.Context, k string) string {
+	var v string
+	_ = s.db.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = ?`, k).Scan(&v)
+	return v
+}
+
+func (s *Store) SetMeta(ctx context.Context, k, v string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, k, v)
+	return err
+}
+
+// Chats lists chats with messages, newest first, each with its last message.
+func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
+	// Each chat's last message comes from the (chat, ts) index and its unread count from the
+	// partial unread index, so the list costs about one index probe per chat, not a scan of
+	// every message. The literal status 0 lets SQLite match the partial index.
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.jid, c.name, COALESCE(l.ts, 0), COALESCE(l.text, ''), COALESCE(l.kind, ''),
+			COALESCE(l.from_me, 0), COALESCE(l.status, 0), COALESCE(l.sender_name, ''),
+			(SELECT COUNT(*) FROM messages u WHERE u.chat = c.jid AND u.from_me = 0 AND u.status = 0),
+			c.pinned > 0, c.archived > 0, c.marked_unread > 0, c.avatar, c.avatar_id, c.avatar_at
+		FROM chats c
+		LEFT JOIN messages l ON l.rowid = (SELECT rowid FROM messages WHERE chat = c.jid ORDER BY ts DESC, rowid DESC LIMIT 1)
+		-- A group shows even before its first message here, as WhatsApp lists every group you're in.
+		WHERE l.rowid IS NOT NULL OR c.jid LIKE '%@g.us'
+		ORDER BY c.pinned DESC, COALESCE(l.ts, 0) DESC, c.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Chat{}
+	for rows.Next() {
+		var c Chat
+		if err := rows.Scan(&c.JID, &c.Name, &c.LastTS, &c.LastText, &c.LastKind, &c.LastFromMe, &c.LastStatus, &c.LastSender, &c.Unread,
+			&c.Pinned, &c.Archived, &c.MarkedUnread, &c.Avatar, &c.avatarID, &c.avatarAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Clear deletes every chat and message, after a logout.
+func (s *Store) Clear(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM messages; DELETE FROM chats; DELETE FROM meta; DELETE FROM scheduled;`)
+	return err
+}

@@ -1,0 +1,1027 @@
+//! A keyboard-first WhatsApp client for one-to-one chats, built with Rune.
+
+#![forbid(unsafe_code)]
+
+mod actions;
+mod bridge;
+#[cfg(target_os = "macos")]
+mod call;
+mod cache;
+mod fmt;
+mod dialogs;
+mod format;
+mod icons;
+mod keys;
+mod login;
+mod menus;
+mod notify;
+mod overview;
+mod qr;
+mod scenes;
+mod schedule;
+mod theme;
+mod ui;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use bridge::{Bridge, Chat, Command, Event, Member, Msg, Scheduled};
+use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Titlebar, Tx};
+
+pub enum Conn {
+    Starting,
+    Qr(qr::Qr),
+    QrExpired,
+    Connecting,
+    Ready,
+    Offline,
+    /// The bridge process ended.
+    Down,
+}
+
+pub enum Dialog {
+    Help,
+    NewChat,
+    /// A destructive chat action waiting for a yes.
+    Confirm(actions::Confirm),
+    /// Delete message `idx`; `everyone` when it can still be deleted for everyone.
+    DeleteMsg { idx: usize, everyone: bool },
+    /// Pick a chat to forward message `id` of chat `from` to.
+    Forward { from: String, id: String },
+}
+
+/// Vim modes: Normal moves around, Insert types into the focused field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+}
+
+/// The pane Normal-mode motions act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    List,
+    Chat,
+}
+
+/// A photo shown full size: the index of its message, and the image at full resolution.
+pub struct Viewer {
+    pub idx: usize,
+    pub image: Option<Image>,
+}
+
+pub struct Open {
+    pub jid: String,
+    pub name: String,
+}
+
+pub struct State {
+    pub conn: Conn,
+    /// Linked at least once this run: keeps the chat screen up while reconnecting.
+    pub linked: bool,
+    pub chats: Vec<Chat>,
+    /// Bumped whenever `chats` is replaced, to key caches of what's derived from it.
+    pub chats_rev: u64,
+    /// The last `visible()` answer and what it was computed from.
+    visible_cache: RefCell<Option<(u64, String, bool, Rc<[usize]>)>>,
+    msg_cache: cache::MsgCache,
+    pub search: TextEdit,
+    /// Highlighted row in the filtered chat list.
+    pub cursor: usize,
+    pub mode: Mode,
+    pub pane: Pane,
+    /// Selected message in the chat pane, as an index into `messages`.
+    pub msel: Option<usize>,
+    /// A count or operator typed in Normal mode, waiting for its motion ("5", "g", "y").
+    pub pending: String,
+    pub viewer: Option<Viewer>,
+    /// A photo `yy` asked for, still decoding: it goes to the clipboard once ready.
+    copying: Option<Image>,
+    cache: Option<ImageCache>,
+    /// Messages of the open chat in view, as the list reports them.
+    pub msg_range: std::ops::Range<usize>,
+    /// Photos of the open chat, by file path.
+    pub imgs: HashMap<String, Image>,
+    /// Chat pictures, by file path.
+    pub avatars: HashMap<String, Image>,
+    ready: usize,
+    pub open: Option<Open>,
+    pub messages: Vec<Msg>,
+    /// Chats where someone is typing, with who (in a group) or "", until when it shows unless
+    /// renewed: a lost "paused" must not leave it on.
+    pub typing: HashMap<String, (String, Instant)>,
+    pub draft: TextEdit,
+    drafts: HashMap<String, String>,
+    pub dialog: Option<Dialog>,
+    /// Files waiting to be sent with the draft as caption.
+    pub attachments: Vec<std::path::PathBuf>,
+    /// Videos and documents downloading because the user asked to open them.
+    pub downloading: std::collections::HashSet<String>,
+    /// The message the draft replies to.
+    pub reply: Option<String>,
+    /// The message the draft edits.
+    pub editing: Option<String>,
+    /// The list shows archived chats instead of the others.
+    pub archived_view: bool,
+    /// Sensor mode, for sharing the screen: names stay, numbers are masked, and message text,
+    /// previews, photos and profile photos are hidden except where the pointer or the cursor is.
+    pub sensor: bool,
+    /// The message or chat the pointer is over, shown unblurred in sensor mode.
+    pub peek: Option<String>,
+    pub fwd_query: TextEdit,
+    /// Members of the groups opened this run, for tagging.
+    pub members: HashMap<String, Vec<Member>>,
+    /// People tagged in the draft.
+    tagged: Vec<Member>,
+    /// Highlighted row of the tag picker.
+    pub mention_cursor: usize,
+    /// Escape closed the tag picker until the draft changes.
+    pub mention_off: bool,
+    pub fwd_cursor: usize,
+    /// Messages waiting to be sent later, from every chat, soonest first.
+    pub scheduled: Vec<Scheduled>,
+    /// The time picker is open above the composer: Enter schedules the draft instead of sending.
+    pub scheduling: bool,
+    /// The scheduled message the composer edits, while the picker is open.
+    pub sched_edit: Option<schedule::SchedEdit>,
+    /// The send time typed in the schedule picker.
+    pub when: TextEdit,
+    /// The sidebar lists every scheduled message instead of the chats.
+    pub sched_view: bool,
+    /// Highlighted row of the scheduled list.
+    pub sched_cursor: usize,
+    /// Highlighted row of the overview shown with no chat open.
+    pub ov_cursor: usize,
+    pub phone: TextEdit,
+    pub checking: bool,
+    pub toast: Option<(String, Instant)>,
+    focused: bool,
+    bridge: Option<Bridge>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            conn: Conn::Starting,
+            linked: false,
+            chats: Vec::new(),
+            chats_rev: 0,
+            visible_cache: RefCell::new(None),
+            msg_cache: cache::MsgCache::new(8),
+            search: TextEdit::default(),
+            cursor: 0,
+            mode: Mode::Normal,
+            pane: Pane::List,
+            msel: None,
+            pending: String::new(),
+            viewer: None,
+            copying: None,
+            cache: None,
+            imgs: HashMap::new(),
+            msg_range: 0..0,
+            avatars: HashMap::new(),
+            ready: 0,
+            open: None,
+            messages: Vec::new(),
+            typing: HashMap::new(),
+            draft: TextEdit::default(),
+            drafts: HashMap::new(),
+            dialog: None,
+            reply: None,
+            attachments: Vec::new(),
+            downloading: std::collections::HashSet::new(),
+            editing: None,
+            archived_view: false,
+            sensor: false,
+            peek: None,
+            fwd_query: TextEdit::default(),
+            members: HashMap::new(),
+            tagged: Vec::new(),
+            mention_cursor: 0,
+            mention_off: false,
+            fwd_cursor: 0,
+            scheduled: Vec::new(),
+            scheduling: false,
+            sched_edit: None,
+            when: TextEdit::default(),
+            sched_view: false,
+            sched_cursor: 0,
+            ov_cursor: 0,
+            phone: TextEdit::default(),
+            checking: false,
+            toast: None,
+            focused: true,
+            bridge: None,
+        }
+    }
+}
+
+const TOAST_FOR: Duration = Duration::from_secs(4);
+/// How long "typing…" stays without a fresh composing event; WhatsApp resends it while typing.
+const TYPING_FOR: Duration = Duration::from_secs(15);
+
+impl State {
+    pub fn send_cmd(&self, cmd: Command) {
+        self.send(cmd);
+    }
+
+    fn send(&self, cmd: Command) {
+        if let Some(b) = &self.bridge {
+            b.send(cmd);
+        }
+    }
+
+    /// Indices into `chats` that match the search, in list order.
+    pub fn visible(&self) -> Rc<[usize]> {
+        if let Some((rev, q, archived, v)) = &*self.visible_cache.borrow()
+            && *rev == self.chats_rev
+            && *archived == self.archived_view
+            && *q == self.search.text
+        {
+            return v.clone();
+        }
+        let v: Rc<[usize]> = self.filter_chats().into();
+        *self.visible_cache.borrow_mut() = Some((self.chats_rev, self.search.text.clone(), self.archived_view, v.clone()));
+        v
+    }
+
+    fn filter_chats(&self) -> Vec<usize> {
+        let q = self.search.text.trim().to_lowercase();
+        let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+        self.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                (c.archived == self.archived_view || !q.is_empty())
+                    && (q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || (digits.len() >= 3 && c.jid.contains(&digits)))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn is_open(&self, jid: &str) -> bool {
+        self.open.as_ref().is_some_and(|o| o.jid == jid)
+    }
+
+    /// Opens a chat. `insert` puts the caret in the composer; otherwise Normal mode browses it.
+    pub fn open_chat(&mut self, jid: String, name: String, insert: bool, tx: &mut Tx) {
+        if !self.is_open(&jid) {
+            self.close_schedule();
+            if let Some(prev) = &self.open {
+                self.drafts.insert(prev.jid.clone(), std::mem::take(&mut self.draft.text));
+            }
+            let draft = self.drafts.remove(&jid).unwrap_or_default();
+            let end = draft.len();
+            self.draft.replace_text(draft);
+            self.draft.set_caret(end);
+            if let Some(prev) = &self.open {
+                self.msg_cache.put(prev.jid.clone(), std::mem::take(&mut self.messages));
+            }
+            self.messages = self.msg_cache.take(&jid).unwrap_or_default();
+            self.msg_range = 0..0;
+            self.msel = None;
+            self.reply = None;
+            if self.editing.take().is_some() {
+                self.draft.clear();
+            }
+            self.viewer = None;
+            self.send(Command::Open { jid: jid.clone() });
+            self.tagged.clear();
+            if jid.ends_with("@g.us") {
+                self.send(Command::Members { jid: jid.clone() });
+            }
+            if let Some(c) = self.chats.iter_mut().find(|c| c.jid == jid) {
+                c.unread = 0;
+            }
+            tx.set_title(format!("{} · Keely", format::name(&name, self.sensor)));
+            notify::clear(&jid);
+            self.open = Some(Open { jid, name });
+            self.sync_images();
+            tx.scroll_to_bottom_instant("messages");
+        }
+        if let Some(p) = self.visible().iter().position(|&i| self.is_open(&self.chats[i].jid)) {
+            self.cursor = p;
+        }
+        if insert {
+            self.insert_composer(tx);
+        } else {
+            self.normal(Pane::Chat, tx);
+        }
+    }
+
+    /// Leaves the open chat for the welcome screen, keeping its draft and messages for later.
+    pub fn close_chat(&mut self, tx: &mut Tx) {
+        self.close_schedule();
+        let Some(prev) = self.open.take() else { return };
+        self.drafts.insert(prev.jid.clone(), std::mem::take(&mut self.draft.text));
+        self.draft.clear();
+        self.msg_cache.put(prev.jid, std::mem::take(&mut self.messages));
+        self.msg_range = 0..0;
+        self.msel = None;
+        self.reply = None;
+        self.editing = None;
+        self.viewer = None;
+        self.tagged.clear();
+        self.send(Command::Open { jid: String::new() });
+        tx.set_title("Keely");
+        self.normal(Pane::List, tx);
+    }
+
+    pub fn insert_composer(&mut self, tx: &mut Tx) {
+        if self.open.is_none() {
+            return;
+        }
+        self.mode = Mode::Insert;
+        self.pane = Pane::Chat;
+        tx.focus("composer", false);
+    }
+
+    pub fn insert_search(&mut self, tx: &mut Tx) {
+        self.sched_view = false;
+        self.mode = Mode::Insert;
+        self.pane = Pane::List;
+        self.search.set_selection(0, self.search.text.len());
+        tx.focus("search", false);
+    }
+
+    /// Leaves any field for Normal mode on `pane`.
+    pub fn normal(&mut self, pane: Pane, tx: &mut Tx) {
+        self.mode = Mode::Normal;
+        self.pane = if self.open.is_none() { Pane::List } else { pane };
+        self.pending.clear();
+        if self.pane == Pane::Chat && self.msel.is_none_or(|i| i >= self.messages.len()) {
+            self.msel = self.messages.len().checked_sub(1);
+        }
+        tx.blur();
+    }
+
+    /// A field gained or lost focus by any means (keys or the pointer): keep the mode in step.
+    pub fn field_focus(&mut self, pane: Pane, on: bool) {
+        if on {
+            self.mode = Mode::Insert;
+            self.pane = pane;
+        } else if self.mode == Mode::Insert && self.pane == pane {
+            self.mode = Mode::Normal;
+            if pane == Pane::Chat && self.msel.is_none() {
+                self.msel = self.messages.len().checked_sub(1);
+            }
+        }
+    }
+
+    /// Loads the photos the open chat shows that aren't loaded yet.
+    fn sync_images(&mut self) {
+        let Some(cache) = &self.cache else { return };
+        if let Some(v) = &mut self.viewer
+            && v.image.is_none()
+            && let Some(path) = self.messages.get(v.idx).and_then(Msg::image_path)
+        {
+            v.image = Some(cache.file(path, 2400.0, 2.0));
+        }
+        for c in &self.chats {
+            if !c.avatar.is_empty() && !self.avatars.contains_key(&c.avatar) {
+                self.avatars.insert(c.avatar.clone(), cache.file_scaled(&c.avatar, 48.0, 2.0));
+            }
+        }
+        if self.avatars.len() > self.chats.len() + 32 {
+            let live: std::collections::HashSet<&str> = self.chats.iter().map(|c| c.avatar.as_str()).collect();
+            self.avatars.retain(|k, _| live.contains(k.as_str()));
+        }
+        // Photos near the visible messages are decoded; the rest wait until scrolled to.
+        // Before the list reports its range, take the newest ones.
+        let n = self.messages.len();
+        let near = if self.msg_range.is_empty() {
+            n.saturating_sub(12)..n
+        } else {
+            // The range can still be the last list's, longer than these messages.
+            let end = (self.msg_range.end + 8).min(n);
+            self.msg_range.start.saturating_sub(8).min(end)..end
+        };
+        // Keep few decoded photos: those near view, and the recent ones of chats left lately.
+        if self.imgs.len() > 48 {
+            let live: std::collections::HashSet<&str> = self.messages[near.clone()]
+                .iter()
+                .filter_map(Msg::image_path)
+                .chain(self.msg_cache.paths().take(24))
+                .collect();
+            self.imgs.retain(|k, _| live.contains(k.as_str()));
+        }
+        for m in &self.messages[near] {
+            let Some(path) = m.image_path() else { continue };
+            if !self.imgs.contains_key(path) {
+                let img = if m.kind == "sticker" { cache.file(path, 170.0, 2.0) } else { cache.file_scaled(path, 330.0, 2.0) };
+                self.imgs.insert(path.to_owned(), img);
+            }
+        }
+    }
+
+    /// Opens the photo of message `idx` full size.
+    pub fn view_photo(&mut self, idx: usize) {
+        let Some(m) = self.messages.get(idx) else { return };
+        if !m.is_media() {
+            return;
+        }
+        let image = match (&self.cache, m.image_path()) {
+            (Some(cache), Some(path)) => Some(cache.file(path, 2400.0, 2.0)),
+            _ => None,
+        };
+        self.msel = Some(idx);
+        self.viewer = Some(Viewer { idx, image });
+    }
+
+    /// Moves the viewer to the previous (`-1`) or next (`+1`) photo in the chat.
+    pub fn step_photo(&mut self, delta: isize) {
+        let Some(v) = &self.viewer else { return };
+        let mut i = v.idx as isize + delta;
+        while i >= 0 && (i as usize) < self.messages.len() {
+            if self.messages[i as usize].is_media() {
+                self.view_photo(i as usize);
+                return;
+            }
+            i += delta;
+        }
+    }
+
+    /// Opens a link from a message in the browser.
+    pub fn open_link(&mut self, link: &str, tx: &mut Tx) {
+        let url = if link.starts_with("www.") { format!("https://{link}") } else { link.to_owned() };
+        if tx.open_url(&url).is_err() {
+            self.notify("Can't open the link", tx);
+        }
+    }
+
+    /// Calls the open personal chat through the official WhatsApp app.
+    #[cfg(target_os = "macos")]
+    pub fn call(&mut self, video: bool, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        let Some(phone) = open.jid.strip_suffix("@s.whatsapp.net") else { return };
+        if !call::start(phone, &open.name, video) {
+            self.notify("Can't open WhatsApp", tx);
+        }
+    }
+
+    /// `Space x`: opens the first link in the selected message.
+    pub fn open_selected_link(&mut self, tx: &mut Tx) {
+        let Some(m) = self.msel.and_then(|i| self.messages.get(i)) else { return };
+        let colors = format::Colors { link: rune::Color::BLACK, code_bg: rune::Color::BLACK };
+        match format::parse(&m.text, &colors).links.into_iter().next() {
+            Some(link) => self.open_link(&link, tx),
+            None => self.notify("No link in this message", tx),
+        }
+    }
+
+    /// The "@query" being typed before the caret in a group's composer, with where its "@" is.
+    pub fn mention_query(&self) -> Option<(usize, String)> {
+        let open = self.open.as_ref()?;
+        if !open.jid.ends_with("@g.us") || self.mention_off || self.mode != Mode::Insert || self.pane != Pane::Chat {
+            return None;
+        }
+        let caret = self.draft.focus.min(self.draft.text.len());
+        let before = self.draft.text.get(..caret)?;
+        let at = before.rfind('@')?;
+        let q = &before[at + 1..];
+        let glued = before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace());
+        (!glued && !q.contains(char::is_whitespace) && q.chars().count() <= 30).then(|| (at, q.to_lowercase()))
+    }
+
+    /// Members matching the "@query", at most six.
+    pub fn mention_matches(&self) -> Vec<&Member> {
+        let (Some((_, q)), Some(open)) = (self.mention_query(), &self.open) else { return Vec::new() };
+        self.members
+            .get(&open.jid)
+            .map(|ms| ms.iter().filter(|m| m.name.to_lowercase().contains(&q) || m.jid.starts_with(&q)).take(6).collect())
+            .unwrap_or_default()
+    }
+
+    /// Puts the highlighted member in place of the "@query".
+    pub fn pick_mention(&mut self) -> bool {
+        let Some((at, _)) = self.mention_query() else { return false };
+        let Some(m) = self.mention_matches().get(self.mention_cursor).copied().cloned() else { return false };
+        let caret = self.draft.focus.min(self.draft.text.len());
+        let mut text = self.draft.text.clone();
+        let tag = format!("@{} ", m.name);
+        text.replace_range(at..caret, &tag);
+        self.draft.replace_text(text);
+        self.draft.set_caret(at + tag.len());
+        self.tagged.push(m);
+        self.mention_cursor = 0;
+        true
+    }
+
+    /// Opens the file picker; picked files wait above the composer.
+    pub fn pick_files(&mut self, tx: &mut Tx) {
+        if self.open.is_none() {
+            return;
+        }
+        let options = rune::FileDialogOptions { title: "Kirim file".into(), ..Default::default() };
+        tx.open_files(options, |s: &mut State, result, tx: &mut Tx| {
+            if let Ok(Some(files)) = result {
+                s.add_files(&files, tx);
+            }
+        });
+    }
+
+    pub fn add_files(&mut self, files: &[std::path::PathBuf], tx: &mut Tx) {
+        if self.open.is_none() {
+            return;
+        }
+        for f in files.iter().filter(|f| f.is_file()) {
+            if !self.attachments.contains(f) {
+                self.attachments.push(f.clone());
+            }
+        }
+        self.insert_composer(tx);
+    }
+
+    /// A paste into the composer. Copied files attach as they are. A copied picture with no
+    /// text beside it, or only its link, is saved as a PNG and attached. Text is left to the
+    /// editor: `false`.
+    pub fn paste_into_composer(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        if !content.files().is_empty() {
+            self.add_files(content.files(), tx);
+            return true;
+        }
+        let text = content.text().trim();
+        let only_link = text.starts_with("http") && !text.contains(char::is_whitespace);
+        let Some(image) = content.image().filter(|_| text.is_empty() || only_link) else { return false };
+        match save_pasted(image.png()) {
+            Ok(path) => self.add_files(&[path], tx),
+            Err(_) => self.notify("Couldn't paste the image", tx),
+        }
+        true
+    }
+
+    /// Opens a video or document in the system's app, downloading it first if needed.
+    pub fn open_file(&mut self, idx: usize, tx: &mut Tx) {
+        let (Some(open), Some(m)) = (&self.open, self.messages.get(idx)) else { return };
+        if !m.file.is_empty() {
+            if tx.open_path(&m.file).is_err() {
+                self.notify("Can't open the file", tx);
+            }
+            return;
+        }
+        let (jid, id) = (open.jid.clone(), m.id.clone());
+        self.downloading.insert(id.clone());
+        self.send(Command::Download { jid, id });
+        self.notify("Downloading…", tx);
+    }
+
+    pub fn toggle_sensor(&mut self, tx: &mut Tx) {
+        self.sensor = !self.sensor;
+        self.peek = None;
+        if let Some(o) = &self.open {
+            tx.set_title(format!("{} · Keely", format::name(&o.name, self.sensor)));
+        }
+        self.notify(if self.sensor { "Sensor on" } else { "Sensor off" }, tx);
+    }
+
+    /// Sensor mode: whether `jid`'s profile photo shows, as it does for the open chat and the
+    /// one under the list cursor or the pointer.
+    pub fn chat_focused(&self, jid: &str) -> bool {
+        !self.sensor
+            || self.is_open(jid)
+            || (self.pane == Pane::List && self.cursor_chat().is_some_and(|(j, _)| j == jid))
+            || self.revealed(&format!("chat/{jid}"))
+    }
+
+    /// Whether `key` shows unblurred: sensor off, the pointer over it, or it's the selection.
+    pub fn revealed(&self, key: &str) -> bool {
+        !self.sensor || self.peek.as_deref() == Some(key)
+    }
+
+    /// Copies the selected message: the photo of a photo or sticker, else the text.
+    pub fn yank(&mut self, tx: &mut Tx) {
+        match self.msel {
+            Some(i) if self.messages.get(i).is_some_and(Msg::is_media) => self.copy_photo(i, tx),
+            _ => self.copy_text(tx),
+        }
+    }
+
+    /// Copies the full photo of message `idx`, once decoded (see `poll`).
+    pub fn copy_photo(&mut self, idx: usize, tx: &mut Tx) {
+        let Some(m) = self.messages.get(idx).filter(|m| m.is_media()) else { return };
+        let (Some(cache), false) = (&self.cache, m.file.is_empty()) else {
+            self.notify("Photo not downloaded yet", tx);
+            return;
+        };
+        self.copying = Some(cache.file(&m.file, 2400.0, 2.0));
+    }
+
+    /// Hands a decoded `copying` photo to the clipboard. Whether something changed.
+    fn finish_copy(&mut self, tx: &mut Tx) -> bool {
+        let Some(img) = &self.copying else { return false };
+        if img.error().is_some() {
+            self.copying = None;
+            self.notify("Couldn't copy the photo", tx);
+        } else if img.is_ready() {
+            tx.copy_image_then(img, |s: &mut State, res, tx| {
+                s.notify(if res.is_ok() { "Photo copied" } else { "Couldn't copy the photo" }, tx)
+            });
+            self.copying = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn copy_text(&mut self, tx: &mut Tx) {
+        if let Some(m) = self.msel.and_then(|i| self.messages.get(i))
+            && !m.text.is_empty()
+            && !m.is_event()
+        {
+            tx.copy(m.text.clone());
+            self.notify("Message copied", tx);
+        }
+    }
+
+    /// Opens the chat at `i` in the filtered list.
+    pub fn open_visible(&mut self, i: usize, insert: bool, tx: &mut Tx) {
+        let visible = self.visible();
+        if let Some(&ci) = visible.get(i) {
+            self.cursor = i;
+            let c = &self.chats[ci];
+            let (jid, name) = (c.jid.clone(), c.name.clone());
+            self.open_chat(jid, name, insert, tx);
+        }
+    }
+
+    /// Moves to the next (`+1`) or previous (`-1`) chat and opens it.
+    pub fn step_chat(&mut self, delta: isize, tx: &mut Tx) {
+        let visible = self.visible();
+        if visible.is_empty() {
+            return;
+        }
+        let cur = self
+            .open
+            .as_ref()
+            .and_then(|o| visible.iter().position(|&i| self.chats[i].jid == o.jid))
+            .map_or(if delta > 0 { -1 } else { 0 }, |p| p as isize);
+        let next = (cur + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.open_visible(next, false, tx);
+    }
+
+    pub fn next_unread(&mut self, tx: &mut Tx) {
+        let visible = self.visible();
+        if let Some(i) = visible.iter().position(|&i| (self.chats[i].unread > 0 || self.chats[i].marked_unread) && !self.is_open(&self.chats[i].jid)) {
+            self.open_visible(i, false, tx);
+        } else {
+            self.notify("No unread chats", tx);
+        }
+    }
+
+    pub fn send_draft(&mut self, tx: &mut Tx) {
+        let text = self.draft.text.trim().to_owned();
+        let Some(open) = &self.open else { return };
+        if !self.attachments.is_empty() {
+            if !matches!(self.conn, Conn::Ready) {
+                self.notify("Not connected. Files can't be sent yet.", tx);
+                return;
+            }
+            // The draft becomes the first file's caption, as in WhatsApp.
+            let jid = open.jid.clone();
+            let mut reply = self.reply.take().unwrap_or_default();
+            let mut caption = text;
+            for path in std::mem::take(&mut self.attachments) {
+                let path = path.to_string_lossy().into_owned();
+                self.send(Command::SendFile { jid: jid.clone(), path, text: std::mem::take(&mut caption), reply: std::mem::take(&mut reply) });
+            }
+            self.draft.clear();
+            tx.scroll_to_bottom("messages");
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        if !matches!(self.conn, Conn::Ready) {
+            self.notify("Not connected. Messages can't be sent yet.", tx);
+            return;
+        }
+        let jid = open.jid.clone();
+        match self.editing.take() {
+            Some(id) => self.send(Command::Edit { jid, id, text }),
+            None => {
+                let reply = self.reply.take().unwrap_or_default();
+                let mentions = std::mem::take(&mut self.tagged).into_iter().filter(|m| text.contains(&format!("@{}", m.name))).collect();
+                self.send(Command::Send { jid, text, reply, mentions });
+            }
+        }
+        self.draft.clear();
+        tx.scroll_to_bottom("messages");
+    }
+
+    pub fn start_new_chat(&mut self, tx: &mut Tx) {
+        let phone = self.phone.text.trim().to_owned();
+        if phone.is_empty() || self.checking {
+            return;
+        }
+        self.checking = true;
+        self.send(Command::Start { phone });
+        tx.instant();
+    }
+
+    pub fn close_dialog(&mut self, tx: &mut Tx) {
+        self.dialog = None;
+        self.checking = false;
+        self.normal(self.pane, tx);
+    }
+
+    pub fn show_dialog(&mut self, d: Dialog, tx: &mut Tx) {
+        if matches!(d, Dialog::NewChat) {
+            self.phone.clear();
+            self.checking = false;
+        }
+        self.dialog = Some(d);
+        tx.instant();
+    }
+
+    pub fn relink(&mut self) {
+        self.conn = Conn::Connecting;
+        self.send(Command::Relink);
+    }
+
+    pub fn logout(&mut self, tx: &mut Tx) {
+        self.send(Command::Logout);
+        self.dialog = None;
+        self.open = None;
+        self.linked = false;
+        self.chats.clear();
+        self.messages.clear();
+        self.msg_cache.clear();
+        self.imgs.clear();
+        self.viewer = None;
+        self.drafts.clear();
+        self.draft.clear();
+        self.scheduled.clear();
+        self.scheduling = false;
+        self.sched_edit = None;
+        self.conn = Conn::Connecting;
+        tx.set_title("Keely");
+    }
+
+    /// An agent's draft lands in the chat's composer, below any text already there.
+    fn put_draft(&mut self, jid: String, text: String, tx: &mut Tx) {
+        let join = |cur: &str| if cur.trim().is_empty() { text.clone() } else { format!("{}\n\n{text}", cur.trim_end()) };
+        if !self.is_open(&jid) {
+            let name = self.chats.iter().find(|c| c.jid == jid).map(|c| format::name(&c.name, self.sensor)).unwrap_or_default();
+            let draft = join(self.drafts.get(&jid).map_or("", String::as_str));
+            self.drafts.insert(jid, draft);
+            self.notify(format!("New draft for {name}"), tx);
+            return;
+        }
+        // The composer holds a message being edited: the draft would mix into it.
+        if self.editing.is_some() || self.sched_edit.is_some() {
+            self.notify("AI draft not added. Finish editing first", tx);
+            return;
+        }
+        let draft = join(&self.draft.text);
+        let end = draft.len();
+        self.draft.replace_text(draft);
+        self.draft.set_caret(end);
+    }
+
+    pub fn notify(&mut self, text: impl Into<String>, tx: &mut Tx) {
+        self.toast = Some((text.into(), Instant::now() + TOAST_FOR));
+        tx.wake_after(TOAST_FOR);
+    }
+
+    pub fn set_focused(&mut self, on: bool) {
+        if self.focused != on {
+            self.focused = on;
+            if let (true, Some(open)) = (on, &self.open) {
+                notify::clear(&open.jid);
+            }
+            self.send(Command::Focus { on });
+        }
+    }
+
+    fn apply(&mut self, ev: Event, tx: &mut Tx) {
+        match ev {
+            Event::State { state, qr, linked } => {
+                self.conn = match state.as_str() {
+                    "qr" => match qr::Qr::encode(&qr) {
+                        Some(code) => Conn::Qr(code),
+                        None => Conn::QrExpired,
+                    },
+                    "qr_expired" => Conn::QrExpired,
+                    "connecting" => {
+                        if linked && !self.linked {
+                            self.linked = true;
+                            self.normal(Pane::List, tx);
+                        }
+                        Conn::Connecting
+                    }
+                    "ready" => {
+                        if !std::mem::replace(&mut self.linked, true) && self.open.is_none() {
+                            self.normal(Pane::List, tx);
+                        }
+                        Conn::Ready
+                    }
+                    _ => Conn::Offline,
+                };
+                if !matches!(self.conn, Conn::Ready | Conn::Offline | Conn::Connecting) {
+                    self.linked = false;
+                }
+            }
+            Event::Chats { chats } => {
+                self.chats = chats;
+                self.chats_rev += 1;
+                if let Some(o) = &mut self.open
+                    && let Some(c) = self.chats.iter_mut().find(|c| c.jid == o.jid)
+                {
+                    o.name.clone_from(&c.name);
+                    if self.focused {
+                        c.unread = 0;
+                    }
+                }
+                self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
+                self.sync_images();
+            }
+            Event::History { jid, messages } => {
+                if self.is_open(&jid) {
+                    let viewing = self.viewer.as_ref().and_then(|v| self.messages.get(v.idx)).map(|m| m.id.clone());
+                    self.messages = messages;
+                    // The photo open keeps its message; its index moves with the new list.
+                    match viewing.and_then(|id| self.messages.iter().position(|m| m.id == id)) {
+                        Some(i) => self.viewer.iter_mut().for_each(|v| v.idx = i),
+                        None => self.viewer = None,
+                    }
+                    if self.mode == Mode::Normal && self.pane == Pane::Chat {
+                        self.msel = self.messages.len().checked_sub(1);
+                    }
+                    self.sync_images();
+                    tx.scroll_to_bottom_instant("messages");
+                }
+            }
+            Event::Msg { jid, msg, new } => {
+                // Notify unless the chat is in front of you; a revoked or empty message says nothing.
+                if new && (!self.focused || !self.is_open(&jid)) && msg.kind != "revoked" {
+                    notify::post(self.chats.iter().find(|c| c.jid == jid), &jid, &msg, self.sensor);
+                }
+                self.typing.remove(&jid);
+                if !self.is_open(&jid) {
+                    if let Some(msgs) = self.msg_cache.get_mut(&jid) {
+                        cache::upsert(msgs, msg);
+                    }
+                    return;
+                }
+                match self.messages.iter_mut().rev().find(|m| m.id == msg.id) {
+                    Some(m) => {
+                        // A file asked for opens once its download lands.
+                        if !msg.file.is_empty() && m.file.is_empty() && self.downloading.remove(&msg.id) {
+                            let _ = tx.open_path(&msg.file);
+                        }
+                        *m = msg;
+                    }
+                    None => {
+                        let mine = msg.from_me;
+                        let at_end = self.msel.is_some_and(|i| i + 1 == self.messages.len());
+                        self.messages.push(msg);
+                        if at_end {
+                            self.msel = Some(self.messages.len() - 1);
+                        }
+                        if mine {
+                            tx.scroll_to_bottom("messages");
+                        }
+                    }
+                }
+                self.sync_images();
+            }
+            Event::Typing { jid, on, name } => {
+                if on {
+                    self.typing.insert(jid, (name, Instant::now() + TYPING_FOR));
+                    tx.wake_after(TYPING_FOR);
+                } else {
+                    self.typing.remove(&jid);
+                }
+            }
+            Event::Resolved { jid, name } => {
+                self.dialog = None;
+                self.checking = false;
+                self.search.clear();
+                self.open_chat(jid, name, true, tx);
+            }
+            Event::Members { jid, members } => {
+                self.members.insert(jid, members);
+            }
+            Event::Deleted { jid, id } => {
+                if let Some(msgs) = self.msg_cache.get_mut(&jid) {
+                    msgs.retain(|m| m.id != id);
+                }
+                if self.is_open(&jid)
+                    && let Some(i) = self.messages.iter().position(|m| m.id == id)
+                {
+                    self.messages.remove(i);
+                    self.viewer = None;
+                    if let Some(sel) = self.msel {
+                        self.msel = self.messages.len().checked_sub(1).map(|last| sel.min(last));
+                    }
+                }
+            }
+            Event::Scheduled { items } => self.set_scheduled(items, tx),
+            Event::Draft { jid, text } => self.put_draft(jid, text, tx),
+            Event::Error { text } => {
+                self.checking = false;
+                self.notify(text, tx);
+            }
+        }
+    }
+}
+
+/// Runs at frame start: loads photos, notices decoded ones, and clears an expired toast.
+fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    s.sync_images();
+    let mut changed = s.finish_copy(tx);
+    let ready = s.imgs.values().chain(s.avatars.values()).filter(|i| i.is_ready()).count()
+        + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize;
+    if ready != s.ready {
+        s.ready = ready;
+        changed = true;
+    }
+    let typing = s.typing.len();
+    s.typing.retain(|_, (_, until)| Instant::now() < *until);
+    changed |= s.typing.len() != typing;
+    if let Some((_, until)) = &s.toast
+        && Instant::now() >= *until
+    {
+        s.toast = None;
+        changed = true;
+    }
+    changed
+}
+
+fn start_bridge(handle: AppHandle<State>) {
+    let events = handle.clone();
+    let spawned = bridge::spawn(move |ev| match ev {
+        Some(ev) => events.update(move |s, tx| s.apply(ev, tx)),
+        None => events.update(|s, _| {
+            s.conn = Conn::Down;
+            s.bridge = None;
+        }),
+    });
+    handle.update(move |s, tx| match spawned {
+        Ok(b) => {
+            b.send(Command::Focus { on: s.focused });
+            s.bridge = Some(b);
+        }
+        Err(e) => {
+            s.conn = Conn::Down;
+            s.notify(format!("The WhatsApp bridge failed to start: {e}"), tx);
+        }
+    });
+}
+
+/// Where pasted pictures wait in the composer. Sending or scheduling copies them, and the
+/// composer starts empty, so the folder is emptied at each start.
+fn pasted_dir() -> std::path::PathBuf {
+    bridge::data_dir().join("pasted")
+}
+
+/// Saves a pasted picture as "Pasted image 2026-12-15 at 14.05.09.png".
+fn save_pasted(png: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let dir = pasted_dir();
+    std::fs::create_dir_all(&dir)?;
+    let stamp = chrono::Local::now().format("%Y-%m-%d at %H.%M.%S").to_string();
+    let mut path = dir.join(format!("Pasted image {stamp}.png"));
+    for n in 2.. {
+        if !path.exists() {
+            break;
+        }
+        path = dir.join(format!("Pasted image {stamp} ({n}).png"));
+    }
+    std::fs::write(&path, png)?;
+    Ok(path)
+}
+
+/// A panic aborts the app, and an installed app's stderr goes nowhere: keep the last one on disk.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = bridge::data_dir();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("crash.log"), format!("{at}\n{info}\n")));
+        default(info);
+    }));
+}
+
+fn main() {
+    log_panics();
+    let _ = std::fs::remove_dir_all(pasted_dir());
+    rune::prewarm_gpu();
+    let spec = AppSpec {
+        poll: Some(poll),
+        setup: Some(|s: &mut State, waker| s.cache = Some(ImageCache::new(waker))),
+        scenes: scenes::SCENES,
+        min_size: Some((760.0, 520.0)),
+        ..AppSpec::new("Keely", (1080.0, 720.0), State::default, ui::view)
+    };
+    let app = App::new(spec)
+        .titlebar(Titlebar::new(ui::BAR))
+        .on_key_capture(keys::capture)
+        .on_focus(|s: &mut State, on, _| s.set_focused(on));
+    let handle = app.handle();
+    notify::install(handle.clone());
+    app.on_ready(move |_| start_bridge(handle.clone())).run();
+}

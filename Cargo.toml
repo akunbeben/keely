@@ -1,0 +1,36 @@
+[package]
+name = "keely"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+build = "build.rs"
+
+[dependencies]
+# Only what a chat client uses: no video, PDF, SVG or GIF decoders, spellcheck dictionaries or
+# web-only parts. Smaller binary, less memory, faster start.
+rune = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0", default-features = false, features = [
+    "accessibility", "dbus", "embedded-fonts", "icc", "jpeg", "metal-backend", "native-file-dialog", "png", "webp",
+    "wayland-csd-frame", "wayland-csd-title", "x11",
+] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+qrcode = { version = "0.14", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "98d376e20a28eae2e04c77de868925f5721d88b0" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

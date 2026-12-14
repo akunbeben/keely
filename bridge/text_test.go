@@ -1,0 +1,22 @@
+package main
+
+import (
+	"testing"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/proto"
+)
+
+// Businesses such as BPJS send template and interactive cards, not plain text.
+func TestBusinessMessagesShowTheirText(t *testing.T) {
+	tpl := &waE2E.Message{TemplateMessage: &waE2E.TemplateMessage{HydratedTemplate: &waE2E.TemplateMessage_HydratedFourRowTemplate{
+		Title: &waE2E.TemplateMessage_HydratedFourRowTemplate_HydratedTitleText{HydratedTitleText: "Info"}, HydratedContentText: proto.String("Yth. Bapak/Ibu"), HydratedFooterText: proto.String("BPJS"),
+	}}}
+	if got := contentOf(tpl).Text; got != "*Info*\n\nYth. Bapak/Ibu\n\n_BPJS_" {
+		t.Fatalf("template: %q", got)
+	}
+	inter := &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{Body: &waE2E.InteractiveMessage_Body{Text: proto.String("Pilih layanan")}}}
+	if got := contentOf(inter).Text; got != "Pilih layanan" {
+		t.Fatalf("interactive: %q", got)
+	}
+}

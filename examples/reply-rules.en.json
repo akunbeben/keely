@@ -1,0 +1,11 @@
+{
+  "acks": [
+    "ok", "okay", "k+", "noted", "yes", "yep", "yup", "yeah", "sure", "cool", "great", "perfect",
+    "awesome", "nice", "good", "done", "got it", "will do", "sounds good", "all ?right", "agreed", "np",
+    "no problem", "no worries", "cheers", "thanks", "thank you", "thx", "ty", "you'?re welcome", "welcome",
+    "lol", "haha+", "hehe+", "lmao", "amen"
+  ],
+  "titles": ["bro", "dude", "man", "mate", "sir", "ma'?am", "boss", "babe", "so much", "a lot", "again", "too", "all"],
+  "greetings": ["hi", "hey", "hello", "yo", "ping", "good (morning|afternoon|evening)", "morning", "evening"],
+  "names": ["sam", "sammy"]
+}

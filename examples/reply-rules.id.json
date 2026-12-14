@@ -1,0 +1,19 @@
+{
+  "acks": [
+    "ok", "oke+", "okey", "okay", "okh", "okk", "k+", "siap+", "sip+", "noted", "baik", "iya+", "iy", "ya+", "y",
+    "yoi", "yups?", "yes", "yep", "sure", "cool", "great", "nice", "good", "done", "got it",
+    "mantap+", "mantab", "mantul", "thanks", "thank you", "thx", "makasih", "makasi", "mksh", "terima ?kasih",
+    "tq", "ty", "sama[- ]?sama", "wkwk+", "haha+", "hehe+", "aamiin", "amin", "aman", "beres", "nggih",
+    "enggeh", "inggih", "sudah", "udah", "gpp", "gapapa", "ga papa", "ayo", "hoo", "oalah", "sepakat", "setuju"
+  ],
+  "titles": [
+    "mas", "mba", "mbak", "pak", "bu", "bang", "kak", "ka+", "om", "bro", "ayang", "sayang", "yang", "bos+",
+    "dek", "de", "nak", "ma", "mah", "aja+", "deh", "dulu", "dlu", "kembali", "banyak", "juga", "semua",
+    "sekali", "itu", "sih", "kok", "nya"
+  ],
+  "greetings": [
+    "p", "ping", "halo+", "hallo+", "hai", "hi", "hey", "hello", "assalamu.?alaikum",
+    "selamat (pagi|siang|sore|malam)", "pagi", "siang", "sore", "malam", "good (morning|afternoon|evening)"
+  ],
+  "names": []
+}

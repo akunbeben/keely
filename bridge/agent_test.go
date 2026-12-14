@@ -1,0 +1,288 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/store/sqlstore"
+)
+
+const (
+	budi  = "62811@s.whatsapp.net"
+	ibu   = "62812@s.whatsapp.net"
+	group = "1203@g.us"
+)
+
+// agentBridge is a bridge with no WhatsApp connection over a store holding three chats.
+func agentBridge(t *testing.T) (*Bridge, *bytes.Buffer) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := openDB(filepath.Join(t.TempDir(), "chats.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := openStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for _, c := range []struct{ jid, name string }{{budi, "Budi"}, {ibu, "Ibu"}, {group, "Tim Ops"}} {
+		_ = st.SetChatName(ctx, c.jid, c.name)
+	}
+	ins := func(chat string, m Msg) {
+		if _, err := st.Insert(ctx, chat, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins(budi, Msg{ID: "b1", FromMe: true, TS: now - 300, Text: "is the server up yet", Status: statusRead})
+	ins(budi, Msg{ID: "b2", TS: now - 200, Text: "100% beres? cek invoice_2 ya", Status: statusUnread})
+	ins(ibu, Msg{ID: "i1", TS: now - 100, Text: "invoice rahasia keluarga", Status: statusUnread})
+	ins(group, Msg{ID: "g1", TS: now - 50, Kind: kindImage, Text: "invoice bulan ini", Sender: "62813@s.whatsapp.net", SenderName: "Sari", Status: statusRead})
+	out := &bytes.Buffer{}
+	return &Bridge{ctx: ctx, log: stderrLog{module: "test"}, store: st, out: bufio.NewWriter(out),
+		schedWake: make(chan struct{}, 1), contactsStale: true}, out
+}
+
+func call(t *testing.T, b *Bridge, tool string, args any, hide ...string) (json.RawMessage, error) {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	return b.agentCall(agentReq{Tool: tool, Args: raw, Hide: hide})
+}
+
+func TestAgentListChatsHidesChats(t *testing.T) {
+	b, _ := agentBridge(t)
+	res, err := call(t, b, "list_chats", map[string]any{}, "ibu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chats []agentChat
+	_ = json.Unmarshal(res, &chats)
+	if len(chats) != 2 || chats[0].JID != group || chats[1].JID != budi {
+		t.Fatalf("chats: %s", res)
+	}
+	if chats[0].LastMessage != "[photo] invoice bulan ini" || !chats[0].Group || chats[1].Unread != 1 {
+		t.Fatalf("chat fields: %s", res)
+	}
+	res, _ = call(t, b, "list_chats", map[string]any{"filter": "needs_reply"})
+	_ = json.Unmarshal(res, &chats)
+	for _, c := range chats {
+		if !c.NeedsReply {
+			t.Fatalf("needs_reply filter let through %s", c.JID)
+		}
+	}
+	if _, err := call(t, b, "list_chats", map[string]any{"filter": "x"}); err == nil {
+		t.Fatal("bad filter accepted")
+	}
+}
+
+func TestAgentReadMessagesKeepsUnread(t *testing.T) {
+	b, _ := agentBridge(t)
+	res, err := call(t, b, "read_messages", map[string]any{"jid": budi})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Name     string     `json:"name"`
+		Messages []agentMsg `json:"messages"`
+	}
+	_ = json.Unmarshal(res, &got)
+	if got.Name != "Budi" || len(got.Messages) != 2 || got.Messages[0].From != "me" || got.Messages[1].From != "Budi" {
+		t.Fatalf("messages: %s", res)
+	}
+	if u, _ := b.store.Unread(b.ctx, budi); len(u) == 0 {
+		t.Fatal("reading for an agent marked the chat read")
+	}
+	if _, err := call(t, b, "read_messages", map[string]any{"jid": ibu}, "62812@s.whatsapp.net"); err == nil || !strings.Contains(err.Error(), "unknown chat") {
+		t.Fatalf("hidden chat readable: %v", err)
+	}
+}
+
+func TestAgentSearch(t *testing.T) {
+	b, _ := agentBridge(t)
+	res, err := call(t, b, "search_messages", map[string]any{"query": "INVOICE"}, "Ibu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits []struct {
+		JID  string `json:"jid"`
+		From string `json:"from"`
+	}
+	_ = json.Unmarshal(res, &hits)
+	if len(hits) != 2 || hits[0].JID != group || hits[0].From != "Sari" || hits[1].JID != budi {
+		t.Fatalf("hits: %s", res)
+	}
+	// LIKE wildcards in the query match literally.
+	for q, want := range map[string]int{"100%": 1, "invoice_2": 1, "e_b": 0} {
+		res, _ := call(t, b, "search_messages", map[string]any{"query": q})
+		_ = json.Unmarshal(res, &hits)
+		if len(hits) != want {
+			t.Fatalf("%q: %d hits, want %d", q, len(hits), want)
+		}
+	}
+}
+
+func TestAgentDraft(t *testing.T) {
+	b, out := agentBridge(t)
+	if _, err := call(t, b, "draft_reply", map[string]any{"jid": budi, "text": "  siap mas  "}); err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]string
+	_ = json.Unmarshal(out.Bytes(), &ev)
+	if ev["t"] != "draft" || ev["jid"] != budi || ev["text"] != "siap mas" {
+		t.Fatalf("event: %s", out)
+	}
+	if _, err := call(t, b, "draft_reply", map[string]any{"jid": ibu, "text": "x"}, "Ibu"); err == nil {
+		t.Fatal("drafted into a hidden chat")
+	}
+	b.offline = true
+	if _, err := call(t, b, "draft_reply", map[string]any{"jid": budi, "text": "x"}); err != errAppClosed {
+		t.Fatalf("offline draft: %v", err)
+	}
+}
+
+func TestAgentSchedule(t *testing.T) {
+	b, _ := agentBridge(t)
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	if _, err := call(t, b, "schedule_message", map[string]any{"jid": budi, "text": "pagi mas", "at": at.Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := b.store.ListScheduled(b.ctx, "")
+	if len(items) != 1 || items[0].JID != budi || items[0].At != at.Unix() || items[0].State != schedWaiting {
+		t.Fatalf("scheduled: %+v", items)
+	}
+	for _, bad := range []string{time.Now().Add(-time.Minute).Format(time.RFC3339), "tomorrow at 8"} {
+		if _, err := call(t, b, "schedule_message", map[string]any{"jid": budi, "text": "x", "at": bad}); err == nil {
+			t.Fatalf("accepted at %q", bad)
+		}
+	}
+}
+
+// The MCP process reaches the running bridge over the socket.
+func TestAgentSocket(t *testing.T) {
+	b, _ := agentBridge(t)
+	dir, err := os.MkdirTemp("", "wa") // a Unix socket path must stay short
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if _, ok, _ := callAgentSocket(dir, agentReq{Tool: "list_chats"}); ok {
+		t.Fatal("reached a bridge that isn't there")
+	}
+	ln, err := b.serveAgents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if fi, _ := os.Stat(filepath.Join(dir, agentSock)); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode %v", fi.Mode().Perm())
+	}
+	if _, err := b.serveAgents(dir); err == nil {
+		t.Fatal("a second bridge took over the socket")
+	}
+	res, ok, err := callAgentSocket(dir, agentReq{Tool: "list_chats", Hide: []string{"Budi"}})
+	if !ok || err != nil || strings.Contains(string(res), budi) || !strings.Contains(string(res), ibu) {
+		t.Fatalf("socket call: ok=%v err=%v %s", ok, err, res)
+	}
+	if _, _, err := callAgentSocket(dir, agentReq{Tool: "nope"}); err == nil {
+		t.Fatal("unknown tool answered")
+	}
+}
+
+func TestMCPServer(t *testing.T) {
+	var got agentReq
+	s := &mcpServer{hide: []string{"Ibu"}, call: func(r agentReq) (json.RawMessage, error) {
+		got = r
+		return json.RawMessage(`[]`), nil
+	}}
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_chats","arguments":{"filter":"unread"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send_now","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"bogus"}`,
+	}, "\n")
+	var out bytes.Buffer
+	if err := s.serve(strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("want 5 answers (none for the notification), got %d:\n%s", len(lines), out.String())
+	}
+	var init struct {
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(lines[0]), &init)
+	if init.Result.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("initialize: %s", lines[0])
+	}
+	var list struct {
+		Result struct {
+			Tools []mcpTool `json:"tools"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(lines[1]), &list)
+	if len(list.Result.Tools) != 5 {
+		t.Fatalf("tools: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"isError":false`) || got.Tool != "list_chats" || string(got.Args) != `{"filter":"unread"}` || got.Hide[0] != "Ibu" {
+		t.Fatalf("tools/call: %s, forwarded %+v", lines[2], got)
+	}
+	if !strings.Contains(lines[3], `"code":-32602`) || !strings.Contains(lines[4], `"code":-32601`) {
+		t.Fatalf("errors: %s / %s", lines[3], lines[4])
+	}
+}
+
+// With the app closed, read tools open the stores read-only and writes are refused.
+func TestAgentOffline(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if _, _, err := openOffline(dir); err == nil {
+		t.Fatal("opened a folder with no data")
+	}
+	session, _ := openDB(filepath.Join(dir, "session.db"))
+	if err := sqlstore.NewWithDB(session, "sqlite3", stderrLog{}).Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	chats, _ := openDB(filepath.Join(dir, "chats.db"))
+	st, err := openStore(ctx, chats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetChatName(ctx, budi, "Budi")
+	_, _ = st.Insert(ctx, budi, Msg{ID: "b1", TS: time.Now().Unix(), Text: "halo", Status: statusUnread})
+	read := func(when string) *Bridge {
+		b, closeAll, err := openOffline(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		defer closeAll()
+		res, err := call(t, b, "read_messages", map[string]any{"jid": budi})
+		if err != nil || !strings.Contains(string(res), "halo") {
+			t.Fatalf("%s: %v %s", when, err, res)
+		}
+		return b
+	}
+	// The app is still open: its WAL holds the rows.
+	read("app open")
+	// The app closed cleanly: no WAL or shared-memory file is left.
+	session.Close()
+	chats.Close()
+	if _, err := os.Stat(filepath.Join(dir, "chats.db-wal")); err == nil {
+		t.Fatal("WAL left behind")
+	}
+	b := read("app closed")
+	if _, err := call(t, b, "schedule_message", map[string]any{"jid": budi, "text": "x", "at": time.Now().Add(time.Hour).Format(time.RFC3339)}); err != errAppClosed {
+		t.Fatalf("offline schedule: %v", err)
+	}
+}

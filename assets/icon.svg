@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2fd27a"/>
+      <stop offset="1" stop-color="#0a7a49"/>
+    </linearGradient>
+    <linearGradient id="bubble" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6f7ee"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <!-- macOS icon grid: an 824 pt rounded square centred on the 1024 canvas -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4"/>
+  <!-- chat bubble with a tail at the lower left -->
+  <path d="M330 270h364a96 96 0 0 1 96 96v236a96 96 0 0 1-96 96H452l-118 92a14 14 0 0 1-22-13l12-79a96 96 0 0 1-90-96V366a96 96 0 0 1 96-96z" fill="url(#bubble)"/>
+  <!-- a prompt and cursor: typing from the keyboard -->
+  <path d="M386 410l92 74-92 74" fill="none" stroke="#0c8a52" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="520" y="530" width="168" height="44" rx="22" fill="#0c8a52"/>
+</svg>
