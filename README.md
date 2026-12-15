@@ -38,6 +38,12 @@ Add `-read-only` for automations that must only read. Keely then refuses draftin
 
 Reading works while the app is closed. Drafting and scheduling need the app open.
 
+The [keely skill](skills/keely/SKILL.md) teaches an agent how to use these tools well. To install it:
+
+```sh
+npx skills add akunbeben/keely --skill keely -g
+```
+
 Agents should connect through `keely-bridge mcp`. The `agent.sock` and `agent-ro.sock` files in the data folder are internal and may change.
 
 ## Needs reply
