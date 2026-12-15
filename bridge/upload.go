@@ -31,7 +31,7 @@ func (b *Bridge) sendFile(c command) {
 		b.fail("Not connected. The file wasn't sent.")
 		return
 	}
-	if err := b.sendFileAs(cli, to, c.Path, c.Text, c.Reply, cli.GenerateMessageID()); err != nil {
+	if err := b.sendFileAs(cli, to, c.Path, c.Text, c.Reply, c.Mentions, cli.GenerateMessageID()); err != nil {
 		b.fail(err.Error())
 	}
 }
@@ -50,7 +50,7 @@ func checkUpload(path string) error {
 
 // sendFileAs sends a file as message `id` and returns once WhatsApp took it or refused it.
 // Its error is a sentence for the user.
-func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, reply, id string) error {
+func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, reply string, mentions []member, id string) error {
 	chat := to.String()
 	if err := checkUpload(path); err != nil {
 		return err
@@ -70,12 +70,13 @@ func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, 
 		kind = kindVideo
 	}
 	caption = strings.TrimSpace(caption)
+	wire, tagged, names := tagWire(caption, mentions)
 	// Keep a copy beside the downloaded media, so the bubble outlives the original file.
 	local := b.mediaPath(chat, id, filepath.Ext(name))
 	if err := os.WriteFile(local, data, 0o600); err != nil {
 		return errors.New("Couldn't save the file.")
 	}
-	m := Msg{ID: id, FromMe: true, TS: time.Now().Unix(), Text: caption, Status: statusPending, Kind: kind, File: local}
+	m := Msg{ID: id, FromMe: true, TS: time.Now().Unix(), Text: caption, Status: statusPending, Kind: kind, File: local, Mentions: names}
 	if kind == kindDocument {
 		m.Text = name
 		m.Caption = caption
@@ -104,22 +105,28 @@ func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, 
 	if reply != "" {
 		ci, _ = b.quoteOf(cli, to, reply)
 	}
+	if len(tagged) > 0 {
+		if ci == nil {
+			ci = &waE2E.ContextInfo{}
+		}
+		ci.MentionedJID = tagged
+	}
 	var msg *waE2E.Message
 	switch kind {
 	case kindImage:
 		im := &waE2E.ImageMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 			Width: proto.Uint32(uint32(m.W)), Height: proto.Uint32(uint32(m.H)), JPEGThumbnail: thumb, ContextInfo: ci}
-		if caption != "" {
-			im.Caption = &caption
+		if wire != "" {
+			im.Caption = &wire
 		}
 		msg = &waE2E.Message{ImageMessage: im}
 		m.media, _ = proto.Marshal(im)
 	case kindVideo:
 		vm := &waE2E.VideoMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength, ContextInfo: ci}
-		if caption != "" {
-			vm.Caption = &caption
+		if wire != "" {
+			vm.Caption = &wire
 		}
 		msg = &waE2E.Message{VideoMessage: vm}
 		m.media, _ = proto.Marshal(vm)
@@ -127,8 +134,8 @@ func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, 
 		dm := &waE2E.DocumentMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 			FileName: &name, Title: &name, ContextInfo: ci}
-		if caption != "" {
-			dm.Caption = &caption
+		if wire != "" {
+			dm.Caption = &wire
 		}
 		msg = &waE2E.Message{DocumentMessage: dm}
 		m.media, _ = proto.Marshal(dm)

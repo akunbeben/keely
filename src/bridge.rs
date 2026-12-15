@@ -186,7 +186,7 @@ pub enum Command {
     Focus { on: bool },
     Send { jid: String, text: String, reply: String, mentions: Vec<Member> },
     Members { jid: String },
-    SendFile { jid: String, path: String, text: String, reply: String },
+    SendFile { jid: String, path: String, text: String, reply: String, mentions: Vec<Member> },
     Download { jid: String, id: String },
     Edit { jid: String, id: String, text: String },
     /// `on`: for everyone, else for this account only.

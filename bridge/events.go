@@ -197,18 +197,9 @@ func (b *Bridge) send(chat, text, reply string, mentions []member) {
 // buildText makes a text message: the stored copy and what goes on the wire.
 func (b *Bridge) buildText(cli *whatsmeow.Client, jid types.JID, text, reply string, mentions []member) (Msg, *waE2E.Message) {
 	m := Msg{ID: cli.GenerateMessageID(), FromMe: true, TS: time.Now().Unix(), Text: text, Status: statusPending}
-	// The wire text tags people as "@<number>"; the stored text keeps "@Name".
-	wire := text
+	var wire string
 	var tagged []string
-	for _, mb := range mentions {
-		j, err := types.ParseJID(mb.JID)
-		if err != nil || !strings.Contains(text, "@"+mb.Name) {
-			continue
-		}
-		wire = strings.ReplaceAll(wire, "@"+mb.Name, "@"+j.User)
-		tagged = append(tagged, j.String())
-		m.Mentions = append(m.Mentions, mb.Name)
-	}
+	wire, tagged, m.Mentions = tagWire(text, mentions)
 	var ci *waE2E.ContextInfo
 	if reply != "" {
 		if q, orig := b.quoteOf(cli, jid, reply); q != nil {
@@ -231,6 +222,22 @@ func (b *Bridge) buildText(cli *whatsmeow.Client, jid types.JID, text, reply str
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &wire, ContextInfo: ci}}
 	}
 	return m, msg
+}
+
+// tagWire turns "@Name" tags of `mentions` in text into the wire's "@<number>", with the JIDs
+// and names tagged. The stored text keeps "@Name".
+func tagWire(text string, mentions []member) (wire string, jids, names []string) {
+	wire = text
+	for _, mb := range mentions {
+		j, err := types.ParseJID(mb.JID)
+		if err != nil || !strings.Contains(text, "@"+mb.Name) {
+			continue
+		}
+		wire = strings.ReplaceAll(wire, "@"+mb.Name, "@"+j.User)
+		jids = append(jids, j.String())
+		names = append(names, mb.Name)
+	}
+	return wire, jids, names
 }
 
 func (b *Bridge) emitMsg(chat string, m *Msg) {

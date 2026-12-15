@@ -20,3 +20,10 @@ func TestBusinessMessagesShowTheirText(t *testing.T) {
 		t.Fatalf("interactive: %q", got)
 	}
 }
+
+func TestTagWire(t *testing.T) {
+	wire, jids, names := tagWire("cc @Jordan Lee @Ana", []member{{"62811@s.whatsapp.net", "Jordan Lee"}, {"123@lid", "Ana"}, {"9@lid", "Budi"}})
+	if wire != "cc @62811 @123" || len(jids) != 2 || jids[1] != "123@lid" || names[0] != "Jordan Lee" {
+		t.Fatalf("got %q %v %v", wire, jids, names)
+	}
+}

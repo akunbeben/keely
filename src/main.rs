@@ -698,9 +698,11 @@ impl State {
             let jid = open.jid.clone();
             let mut reply = self.reply.take().unwrap_or_default();
             let mut caption = text;
+            let mut mentions = self.take_tags(&mut caption);
             for path in std::mem::take(&mut self.attachments) {
                 let path = path.to_string_lossy().into_owned();
-                self.send(Command::SendFile { jid: jid.clone(), path, text: std::mem::take(&mut caption), reply: std::mem::take(&mut reply) });
+                let (text, mentions) = (std::mem::take(&mut caption), std::mem::take(&mut mentions));
+                self.send(Command::SendFile { jid: jid.clone(), path, text, reply: std::mem::take(&mut reply), mentions });
             }
             self.draft.clear();
             tx.scroll_to_bottom("messages");

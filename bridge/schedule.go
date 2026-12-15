@@ -330,18 +330,18 @@ func (b *Bridge) sendScheduled(cli *whatsmeow.Client, s Scheduled) {
 			return
 		}
 		// The text goes with the first part: as its caption, or alone.
-		text, reply := "", ""
+		text, reply, mentions := "", "", []member(nil)
 		if i == 0 {
-			text, reply = s.Text, s.Reply
+			text, reply, mentions = s.Text, s.Reply, s.Mentions
 		}
 		if len(s.Files) == 0 {
-			m, msg := b.buildText(cli, jid, text, reply, s.Mentions)
+			m, msg := b.buildText(cli, jid, text, reply, mentions)
 			m.ID = id
 			if err = b.showOutgoing(s.JID, &m); err == nil {
 				err = b.deliver(cli, jid, id, msg)
 			}
 		} else {
-			err = b.sendFileAs(cli, jid, s.Files[i], text, reply, id)
+			err = b.sendFileAs(cli, jid, s.Files[i], text, reply, mentions, id)
 		}
 		if err != nil {
 			_ = b.store.SetSchedPart(b.ctx, s.ID, i, "")
