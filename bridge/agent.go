@@ -8,6 +8,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -81,8 +82,8 @@ func (b *Bridge) serveAgent(c net.Conn) {
 	}
 	var req agentReq
 	resp := agentResp{}
-	if err := json.Unmarshal(line, &req); err != nil {
-		resp.Error = "bad request"
+	if err := strictJSON(line, &req); err != nil {
+		resp.Error = "bad request: " + err.Error()
 	} else if res, err := b.agentCall(req); err != nil {
 		resp.Error = err.Error()
 	} else {
@@ -180,10 +181,18 @@ func parseArgs(req agentReq, v any) error {
 	if len(req.Args) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(req.Args, v); err != nil {
+	if err := strictJSON(req.Args, v); err != nil {
 		return fmt.Errorf("bad arguments: %v", err)
 	}
 	return nil
+}
+
+// strictJSON decodes data and refuses fields v doesn't have, so a misspelled argument fails
+// instead of being ignored.
+func strictJSON(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
 }
 
 // visibleChats is the chat list as the UI names it, without the hidden chats.
@@ -214,6 +223,9 @@ func hidden(c Chat, hide []string) bool {
 
 // findChat returns a visible chat. A hidden chat reads as unknown, so its existence doesn't leak.
 func (b *Bridge) findChat(jid string, hide []string) (Chat, error) {
+	if jid == "" {
+		return Chat{}, errors.New("jid is required: use a jid from list_chats")
+	}
 	chats, err := b.visibleChats(hide)
 	if err != nil {
 		return Chat{}, err

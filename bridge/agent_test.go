@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,6 +105,17 @@ func TestAgentReadMessagesKeepsUnread(t *testing.T) {
 	}
 }
 
+// A misspelled or unknown argument fails instead of being ignored.
+func TestAgentRejectsUnknownArgs(t *testing.T) {
+	b, _ := agentBridge(t)
+	if _, err := call(t, b, "read_messages", map[string]any{"chat": budi}); err == nil || !strings.Contains(err.Error(), `unknown field "chat"`) {
+		t.Fatalf("unknown arg: %v", err)
+	}
+	if _, err := call(t, b, "read_messages", map[string]any{}); err == nil || !strings.Contains(err.Error(), "jid is required") {
+		t.Fatalf("missing jid: %v", err)
+	}
+}
+
 func TestAgentSearch(t *testing.T) {
 	b, _ := agentBridge(t)
 	res, err := call(t, b, "search_messages", map[string]any{"query": "INVOICE"}, "Ibu")
@@ -192,6 +204,15 @@ func TestAgentSocket(t *testing.T) {
 	}
 	if _, _, err := callAgentSocket(dir, agentReq{Tool: "nope"}); err == nil {
 		t.Fatal("unknown tool answered")
+	}
+	// A request with a misspelled top-level field is refused.
+	c, _ := net.Dial("unix", filepath.Join(dir, agentSock))
+	_, _ = c.Write([]byte(`{"tool":"list_chats","arguments":{}}` + "\n"))
+	var resp agentResp
+	_ = json.NewDecoder(c).Decode(&resp)
+	c.Close()
+	if !strings.Contains(resp.Error, `unknown field "arguments"`) {
+		t.Fatalf("misspelled request field: %+v", resp)
 	}
 }
 
