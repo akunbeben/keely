@@ -34,7 +34,11 @@ claude mcp add keely -- "$HOME/Applications/Keely.app/Contents/MacOS/keely-bridg
 
 On Linux the binary is `~/.local/share/keely/keely-bridge`. Add `-hide "Ibu,628123456789@s.whatsapp.net"` to keep chats away from the agent, by name or jid.
 
+Add `-read-only` for automations that must only read. Keely then refuses drafting and scheduling.
+
 Reading works while the app is closed. Drafting and scheduling need the app open.
+
+Agents should connect through `keely-bridge mcp`. The `agent.sock` and `agent-ro.sock` files in the data folder are internal and may change.
 
 ## Needs reply
 
