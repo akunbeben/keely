@@ -96,6 +96,11 @@ func main() {
 }
 
 func run(data string) error {
+	// Stored media paths are absolute, so agents in another folder can open them.
+	data, err := filepath.Abs(data)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return err
 	}

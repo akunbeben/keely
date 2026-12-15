@@ -8,11 +8,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -113,6 +116,39 @@ func TestAgentRejectsUnknownArgs(t *testing.T) {
 	}
 	if _, err := call(t, b, "read_messages", map[string]any{}); err == nil || !strings.Contains(err.Error(), "jid is required") {
 		t.Fatalf("missing jid: %v", err)
+	}
+}
+
+func TestAgentMessageFields(t *testing.T) {
+	b, _ := agentBridge(t)
+	file := filepath.Join(t.TempDir(), "q3.pdf")
+	_ = os.WriteFile(file, []byte("%PDF"), 0o600)
+	doc, _ := proto.Marshal(&waE2E.DocumentMessage{Mimetype: proto.String("application/pdf"), FileName: proto.String("q3.pdf")})
+	_, _ = b.store.Insert(b.ctx, group, Msg{ID: "g2", TS: time.Now().Unix(), Kind: kindDocument, Text: "q3.pdf", Caption: "cek ya",
+		File: file, media: doc, Sender: "62814@s.whatsapp.net", SenderName: "Andi", QuoteID: "g1", QuoteText: "invoice bulan ini"})
+	var got struct {
+		Messages []agentMsg `json:"messages"`
+	}
+	res, _ := call(t, b, "read_messages", map[string]any{"jid": group})
+	_ = json.Unmarshal(res, &got)
+	want := agentMsg{ID: "g2", From: "Andi", SenderJID: "62814@s.whatsapp.net", SenderName: "Andi", Text: "[document: q3.pdf] cek ya",
+		Kind: kindDocument, Mime: "application/pdf", Caption: "cek ya", Filename: "q3.pdf", File: file, QuoteID: "g1", QuoteText: "invoice bulan ini"}
+	if len(got.Messages) != 2 {
+		t.Fatalf("messages: %s", res)
+	}
+	g := got.Messages[1]
+	g.At = ""
+	if !reflect.DeepEqual(g, want) {
+		t.Fatalf("got  %+v\nwant %+v", g, want)
+	}
+	if g := got.Messages[0]; g.Kind != kindImage || g.Caption != "invoice bulan ini" || g.File != "" {
+		t.Fatalf("photo without a file: %+v", g)
+	}
+	// In a 1:1 chat the other person is the sender. from_me is always present.
+	res, _ = call(t, b, "read_messages", map[string]any{"jid": budi})
+	if !strings.Contains(string(res), `"from_me":false,"from":"Budi","sender_jid":"`+budi+`","sender_name":"Budi"`) ||
+		!strings.Contains(string(res), `"from_me":true,"from":"me"`) {
+		t.Fatalf("1:1 senders: %s", res)
 	}
 }
 

@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"google.golang.org/protobuf/proto"
 )
 
 const agentSock = "agent.sock"
@@ -287,27 +289,91 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 }
 
 type agentMsg struct {
-	ID        string `json:"id"`
-	At        string `json:"at"`
-	From      string `json:"from"`
-	Text      string `json:"text"`
-	ReplyTo   string `json:"reply_to,omitempty"`
-	Edited    bool   `json:"edited,omitempty"`
-	Forwarded bool   `json:"forwarded,omitempty"`
+	ID     string `json:"id"`
+	At     string `json:"at"`
+	FromMe bool   `json:"from_me"`
+	// A display name: "me", the sender's name, or the chat's name in a 1:1 chat.
+	From       string `json:"from"`
+	SenderJID  string `json:"sender_jid,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	// The message as one line of text, media named in brackets, such as "[photo] caption".
+	Text     string `json:"text"`
+	Kind     string `json:"kind,omitempty"`
+	Mime     string `json:"mime,omitempty"`
+	Caption  string `json:"caption,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	// The downloaded media file, an absolute path, when it is on disk.
+	File      string   `json:"file,omitempty"`
+	QuoteID   string   `json:"quote_id,omitempty"`
+	QuoteText string   `json:"quote_text,omitempty"`
+	Mentions  []string `json:"mentions,omitempty"`
+	Edited    bool     `json:"edited,omitempty"`
+	Forwarded bool     `json:"forwarded,omitempty"`
 }
 
-func toAgentMsg(c Chat, m Msg) agentMsg {
-	from := c.Name
+func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
+	a := agentMsg{ID: m.ID, At: stamp(m.TS), FromMe: m.FromMe, Text: describe(m.Kind, m.Text, m.Caption), Kind: m.Kind,
+		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, Edited: m.Edited, Forwarded: m.Forwarded}
 	switch {
 	case m.FromMe:
-		from = "me"
-	case m.SenderName != "":
-		from = m.SenderName
+		a.From = "me"
+		if cli := b.client(); cli != nil && cli.Store.ID != nil {
+			a.SenderJID, a.SenderName = cli.Store.ID.ToNonAD().String(), cli.Store.PushName
+		}
 	case m.Sender != "":
-		from = m.Sender
+		a.SenderJID, a.SenderName, a.From = m.Sender, m.SenderName, m.SenderName
+		if a.From == "" {
+			a.From = m.Sender
+		}
+	case !strings.HasSuffix(c.JID, "@g.us"):
+		a.SenderJID, a.SenderName, a.From = c.JID, c.Name, c.Name
+	default:
+		a.From = c.Name
 	}
-	return agentMsg{ID: m.ID, At: stamp(m.TS), From: from, Text: describe(m.Kind, m.Text, m.Caption),
-		ReplyTo: m.QuoteText, Edited: m.Edited, Forwarded: m.Forwarded}
+	switch m.Kind {
+	case kindImage, kindVideo:
+		a.Caption = m.Text
+	case kindDocument:
+		a.Filename, a.Caption = m.Text, m.Caption
+	}
+	if m.Kind == kindImage || m.Kind == kindVideo || m.Kind == kindDocument || m.Kind == kindSticker {
+		if _, blob, err := b.store.Media(b.ctx, c.JID, m.ID); err == nil {
+			a.Mime = storedMime(m.Kind, blob)
+		}
+	}
+	if m.File != "" && filepath.IsAbs(m.File) {
+		if fi, err := os.Stat(m.File); err == nil && fi.Mode().IsRegular() {
+			a.File = m.File
+		}
+	}
+	return a
+}
+
+// storedMime reads the mimetype from a stored media message.
+func storedMime(kind string, blob []byte) string {
+	if len(blob) == 0 {
+		return ""
+	}
+	var m interface {
+		proto.Message
+		GetMimetype() string
+	}
+	switch kind {
+	case kindImage:
+		m = &waE2E.ImageMessage{}
+	case kindVideo:
+		m = &waE2E.VideoMessage{}
+	case kindDocument:
+		m = &waE2E.DocumentMessage{}
+	case kindSticker:
+		m = &waE2E.StickerMessage{}
+	default:
+		return ""
+	}
+	if proto.Unmarshal(blob, m) != nil {
+		return ""
+	}
+	return m.GetMimetype()
 }
 
 func (b *Bridge) agentReadMessages(req agentReq) (any, error) {
@@ -329,7 +395,7 @@ func (b *Bridge) agentReadMessages(req agentReq) (any, error) {
 	}
 	out := make([]agentMsg, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, toAgentMsg(c, m))
+		out = append(out, b.toAgentMsg(c, m))
 	}
 	return map[string]any{"jid": c.JID, "name": c.Name, "messages": out}, nil
 }
@@ -376,7 +442,7 @@ func (b *Bridge) agentSearch(req agentReq) (any, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, hit{toAgentMsg(c, f.Msg), c.JID, c.Name})
+		out = append(out, hit{b.toAgentMsg(c, f.Msg), c.JID, c.Name})
 		if len(out) == limit {
 			break
 		}
