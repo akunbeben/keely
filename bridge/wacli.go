@@ -10,6 +10,8 @@ import (
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 // wacli (wacli.sh) keeps a WhatsApp archive of the same account in SQLite. Its messages fill in
@@ -69,7 +71,7 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 		NULLIF(push_name, ''), NULLIF(business_name, ''), '') FROM contacts`); err == nil {
 		for crows.Next() {
 			var jid, name string
-			if crows.Scan(&jid, &name) == nil && name != "" && !redacted(name) {
+			if crows.Scan(&jid, &name) == nil && name != "" && !core.Redacted(name) {
 				user, _, _ := strings.Cut(jid, "@")
 				names[user] = name
 			}
@@ -80,23 +82,9 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 	b.wacliLIDs, b.wacliNames = lids, names
 	b.mu.Unlock()
 	b.retagImported(src, chatOfFn(lids))
-	own := b.ownUsers()
+	own := b.account()
 	b.fixImportedFromMe(src, chatOfFn(lids), own)
-	chatOf := func(jid string) (string, bool) {
-		user, server, ok := strings.Cut(jid, "@")
-		switch {
-		case !ok:
-			return "", false
-		case server == "g.us" || server == "s.whatsapp.net":
-			return jid, true
-		case server == "lid":
-			if pn, ok := lids[user]; ok {
-				return pn + "@s.whatsapp.net", true
-			}
-			return jid, true
-		}
-		return "", false // broadcasts, channels, bots
-	}
+	chatOf := chatOfFn(lids)
 
 	rows, err := src.QueryContext(b.ctx, `
 		SELECT m.rowid, m.chat_jid, m.msg_id, m.from_me, m.ts,
@@ -152,15 +140,15 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 		}
 		m := wacliMsg(text, mtype, caption, name, mime, dpath, key, sha, encSHA, size, local)
 		if revoked {
-			m = Msg{Kind: kindRevoked}
+			m = Msg{Kind: core.KindRevoked}
 		}
-		m.Text, m.Mentions = b.resolveMentions(m.Text, nil)
-		if m.empty() {
+		m.Text, m.Mentions = b.resolveTags(m.Text, nil)
+		if m.Empty() {
 			continue
 		}
-		status := statusRead // old incoming messages count as read
+		status := core.StatusRead // old incoming messages count as read
 		if fromMe {
-			status = statusDelivered
+			status = core.StatusDelivered
 		}
 		if !strings.HasSuffix(chat, "@g.us") || fromMe {
 			senderJID, senderName = "", ""
@@ -170,7 +158,7 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 		if _, err := insChat.ExecContext(b.ctx, chat); err != nil {
 			return imported, err
 		}
-		res, err := insMsg.ExecContext(b.ctx, chat, id, fromMe, ts, m.Text, status, m.Kind, m.media, m.File, edited,
+		res, err := insMsg.ExecContext(b.ctx, chat, id, fromMe, ts, m.Text, status, m.Kind, m.Media, m.File, edited,
 			quoteID, b.plainMentions(shortQuote(quoteText)), quoteFromMe, quoteName, fwd, senderJID, senderName, m.Caption, m.Size,
 			strings.Join(m.Mentions, "\n"))
 		if err != nil {
@@ -242,79 +230,56 @@ func wacliMsg(text, mtype, caption, name, mime, dpath string, key, sha, encSHA [
 	case "":
 		return Msg{Text: text}
 	case "image":
-		m.Kind, m.Text, m.Size = kindImage, caption, 0
+		m.Kind, m.Text, m.Size = core.KindImage, caption, 0
 		media = &waE2E.ImageMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime}
 	case "sticker":
-		m.Kind, m.Size = kindSticker, 0
+		m.Kind, m.Size = core.KindSticker, 0
 		media = &waE2E.StickerMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime}
 	case "video":
-		m.Kind, m.Text = kindVideo, caption
+		m.Kind, m.Text = core.KindVideo, caption
 		media = &waE2E.VideoMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime}
 	case "document":
 		if name == "" {
 			name = "Document"
 		}
-		m.Kind, m.Text, m.Caption = kindDocument, name, caption
+		m.Kind, m.Text, m.Caption = core.KindDocument, name, caption
 		media = &waE2E.DocumentMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime, FileName: &name}
 	case "audio":
-		m.Kind, m.Text = kindAudio, "[Voice message]"
+		m.Kind, m.Text = core.KindAudio, "[Voice message]"
 		media = &waE2E.AudioMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime}
 	default:
 		return Msg{Text: text}
 	}
 	if dpath != "" && len(key) > 0 {
-		m.media, _ = proto.Marshal(media)
+		m.Media, _ = proto.Marshal(media)
 	}
 	return m
 }
 
 // chatOfFn maps a wacli chat JID to this archive's, as importWacliFrom does.
 func chatOfFn(lids map[string]string) func(string) (string, bool) {
-	return func(jid string) (string, bool) {
-		user, server, ok := strings.Cut(jid, "@")
-		switch {
-		case !ok:
-			return "", false
-		case server == "g.us" || server == "s.whatsapp.net":
-			return jid, true
-		case server == "lid":
-			if pn, ok := lids[user]; ok {
-				return pn + "@s.whatsapp.net", true
-			}
-			return jid, true
-		}
-		return "", false
+	f := core.Facts{People: make(map[string]core.Person, len(lids))}
+	for lid, pn := range lids {
+		f.People[lid] = core.Person{Phone: pn}
 	}
-}
-
-// ownUsers returns the user part of the account's phone number and LID, or nil before linking.
-func (b *Bridge) ownUsers() map[string]bool {
-	cli := b.client()
-	if cli == nil || cli.Store.ID == nil {
-		return nil
-	}
-	own := map[string]bool{cli.Store.ID.User: true}
-	if lid := cli.Store.GetLID(); !lid.IsEmpty() {
-		own[lid.User] = true
-	}
-	return own
+	return func(jid string) (string, bool) { return f.Chat(core.Ref{JID: jid}) }
 }
 
 // othersSent reports a group message wacli marks as yours that another member sent. wacli does
 // this for messages their sender later edited. With `own` unknown it trusts wacli.
-func othersSent(chat, sender string, own map[string]bool) bool {
+func othersSent(chat, sender string, own core.Account) bool {
 	user, server, _ := strings.Cut(sender, "@")
-	return own != nil && strings.HasSuffix(chat, "@g.us") && (server == "s.whatsapp.net" || server == "lid") && !own[user]
+	return own.Phone != "" && strings.HasSuffix(chat, "@g.us") && (server == "s.whatsapp.net" || server == "lid") && !own.Is(user)
 }
 
 // fixImportedFromMe gives back to their senders the group messages an earlier version imported
 // as yours (see othersSent). Runs once, after the account is known.
-func (b *Bridge) fixImportedFromMe(src *sql.DB, chatOf func(string) (string, bool), own map[string]bool) {
+func (b *Bridge) fixImportedFromMe(src *sql.DB, chatOf func(string) (string, bool), own core.Account) {
 	if b.store.Meta(b.ctx, "wacli_from_me") == "1" || b.store.Meta(b.ctx, "wacli_rowid") == "" {
 		_ = b.store.SetMeta(b.ctx, "wacli_from_me", "1")
 		return
 	}
-	if own == nil {
+	if own.Phone == "" {
 		return
 	}
 	rows, err := src.QueryContext(b.ctx, `SELECT chat_jid, msg_id, COALESCE(sender_jid, ''), COALESCE(sender_name, '')
@@ -338,7 +303,7 @@ func (b *Bridge) fixImportedFromMe(src *sql.DB, chatOf func(string) (string, boo
 	fixed := 0
 	for _, f := range fixes {
 		res, err := b.store.db.ExecContext(b.ctx, `UPDATE messages SET from_me = 0, sender = ?, sender_name = ?, status = ?
-			WHERE chat = ? AND id = ? AND from_me = 1`, f.sender, f.name, statusRead, f.chat, f.id)
+			WHERE chat = ? AND id = ? AND from_me = 1`, f.sender, f.name, core.StatusRead, f.chat, f.id)
 		if err != nil {
 			b.log.Warnf("wacli from_me fix: %v", err)
 			return
@@ -372,7 +337,7 @@ func (b *Bridge) retagImported(src *sql.DB, chatOf func(string) (string, bool)) 
 			continue
 		}
 		if chat, ok := chatOf(jid); ok {
-			t, names := b.resolveMentions(text, nil)
+			t, names := b.resolveTags(text, nil)
 			fixes = append(fixes, fix{chat, id, t, strings.Join(names, "\n")})
 		}
 	}

@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 	"go.mau.fi/whatsmeow"
-	"sort"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow/appstate"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+
+	"keely/bridge/core"
 )
 
 type command struct {
@@ -29,11 +29,8 @@ type command struct {
 	Path     string   `json:"path"`
 	At       int64    `json:"at"` // when a scheduled message goes, in Unix seconds
 	Files    []string `json:"files"`
-}
-
-type member struct {
-	JID  string `json:"jid"`
-	Name string `json:"name"`
+	// What the UI answers to a draft event (see draftAnswer).
+	Draft *draftAnswer `json:"draft"`
 }
 
 func (b *Bridge) handle(c command) {
@@ -79,7 +76,13 @@ func (b *Bridge) handle(c command) {
 	case "forward":
 		go b.forward(c)
 	case "pin", "archive", "mark", "delete_chat", "clear_chat":
-		go b.chatAction(c)
+		go func() {
+			if err := b.chatAction(b.ctx, c.JID, core.ChatAct{Do: core.ChatDo(c.C), On: c.On}); err != nil {
+				b.fail(err.Error())
+			}
+		}()
+	case "draft_done":
+		b.draftDone(c)
 	case "schedule", "schedule_update", "schedule_send", "schedule_cancel":
 		go b.scheduleCmd(c)
 	case "start":
@@ -110,7 +113,7 @@ func (b *Bridge) sendHistory(chat string) (string, []Msg) {
 // fetchMissing downloads the photos of these messages that have none yet, newest first.
 func (b *Bridge) fetchMissing(chat string, msgs []Msg) {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if m := msgs[i]; (m.Kind == kindImage || m.Kind == kindSticker) && m.File == "" {
+		if m := msgs[i]; (m.Kind == core.KindImage || m.Kind == core.KindSticker) && m.File == "" {
 			b.fetch(chat, m.ID)
 		}
 	}
@@ -182,16 +185,14 @@ func (b *Bridge) groupMembers(ctx context.Context, jid types.JID) ([]member, err
 	if err != nil {
 		return nil, err
 	}
+	me := b.account()
 	out := []member{}
 	for _, p := range info.Participants {
-		pn := p.PhoneNumber
-		if pn.IsEmpty() {
-			pn = b.phoneJID(p.JID, types.EmptyJID)
-		}
-		if cli.Store.ID != nil && (pn.User == cli.Store.ID.User || p.JID.User == cli.Store.LID.User) {
+		who := refOf(p.JID, p.PhoneNumber)
+		if me.Is(p.JID.User) || me.Is(p.PhoneNumber.User) {
 			continue
 		}
-		out = append(out, member{JID: p.JID.ToNonAD().String(), Name: b.personName(pn, p.DisplayName)})
+		out = append(out, member{JID: who.JID, Name: b.personName(who, p.DisplayName)})
 	}
 	return out, nil
 }
@@ -207,54 +208,23 @@ func (b *Bridge) send(chat, text, reply string, mentions []member) {
 		b.fail("Not connected. The message wasn't sent.")
 		return
 	}
-	m, msg := b.buildText(cli, jid, text, reply, mentions)
-	b.sendBuilt(jid, &m, msg)
+	out := b.compose(core.Draft{ID: cli.GenerateMessageID(), Chat: chat, Text: text, Tags: mentions}, reply)
+	if err := b.showOutgoing(chat, &out.Msg); err != nil {
+		b.fail(err.Error())
+		return
+	}
+	go b.deliver(cli, jid, out.Msg.ID, textProto(out))
 }
 
-// buildText makes a text message: the stored copy and what goes on the wire.
-func (b *Bridge) buildText(cli *whatsmeow.Client, jid types.JID, text, reply string, mentions []member) (Msg, *waE2E.Message) {
-	m := Msg{ID: cli.GenerateMessageID(), FromMe: true, TS: time.Now().Unix(), Text: text, Status: statusPending}
-	var wire string
-	var tagged []string
-	wire, tagged, m.Mentions = tagWire(text, mentions)
-	var ci *waE2E.ContextInfo
+// compose puts a message together now, answering message `reply` if one is given.
+func (b *Bridge) compose(d core.Draft, reply string) core.Outgoing {
+	d.TS = time.Now().Unix()
 	if reply != "" {
-		if q, orig := b.quoteOf(cli, jid, reply); q != nil {
-			ci = q
-			m.QuoteID, m.QuoteFromMe, m.QuoteName = reply, orig.FromMe, orig.SenderName
-			m.QuoteText = orig.Text
-			if orig.Kind == kindImage {
-				m.QuoteText = strings.TrimSuffix("Photo · "+orig.Text, " · ")
-			}
+		if m, err := b.store.GetWithMedia(b.ctx, d.Chat, reply); err == nil {
+			d.ReplyTo = m
 		}
 	}
-	if len(tagged) > 0 {
-		if ci == nil {
-			ci = &waE2E.ContextInfo{}
-		}
-		ci.MentionedJID = tagged
-	}
-	msg := &waE2E.Message{Conversation: &wire}
-	if ci != nil {
-		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &wire, ContextInfo: ci}}
-	}
-	return m, msg
-}
-
-// tagWire turns "@Name" tags of `mentions` in text into the wire's "@<number>", with the JIDs
-// and names tagged. The stored text keeps "@Name".
-func tagWire(text string, mentions []member) (wire string, jids, names []string) {
-	wire = text
-	for _, mb := range mentions {
-		j, err := types.ParseJID(mb.JID)
-		if err != nil || !strings.Contains(text, "@"+mb.Name) {
-			continue
-		}
-		wire = strings.ReplaceAll(wire, "@"+mb.Name, "@"+j.User)
-		jids = append(jids, j.String())
-		names = append(names, mb.Name)
-	}
-	return wire, jids, names
+	return core.Compose(d, b.account())
 }
 
 func (b *Bridge) emitMsg(chat string, m *Msg) {
@@ -262,28 +232,33 @@ func (b *Bridge) emitMsg(chat string, m *Msg) {
 }
 
 func (b *Bridge) startChat(phone string) {
-	digits := strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, phone)
-	cli := b.client()
-	if len(digits) < 7 || strings.HasPrefix(digits, "0") || cli == nil || !cli.IsLoggedIn() {
-		b.fail("Enter the number with its country code.")
+	jid, err := b.resolvePhone(b.ctx, phone)
+	if err != nil {
+		b.fail(err.Error())
 		return
 	}
-	res, err := cli.IsOnWhatsApp(b.ctx, []string{"+" + digits})
+	b.emit(map[string]any{"t": "resolved", "jid": jid, "name": b.nameOf(jid)})
+}
+
+// resolvePhone asks WhatsApp for the account behind a phone number with its country code. Its
+// error is a sentence for the user.
+func (b *Bridge) resolvePhone(ctx context.Context, phone string) (string, error) {
+	digits, ok := core.Digits(phone)
+	cli := b.client()
+	if !ok {
+		return "", errors.New("Enter the number with its country code.")
+	}
+	if cli == nil || !cli.IsLoggedIn() {
+		return "", errors.New("Not connected.")
+	}
+	res, err := cli.IsOnWhatsApp(ctx, []string{"+" + digits})
 	if err != nil {
-		b.fail("Couldn't check the number: " + err.Error())
-		return
+		return "", errors.New("Couldn't check the number: " + err.Error())
 	}
 	if len(res) == 0 || !res[0].IsIn {
-		b.fail("This number isn't on WhatsApp.")
-		return
+		return "", errors.New("This number isn't on WhatsApp.")
 	}
-	jid := res[0].JID.ToNonAD()
-	b.emit(map[string]any{"t": "resolved", "jid": jid.String(), "name": b.nameOf(jid, "")})
+	return core.AccountJID(refOf(res[0].JID, res[0].PhoneNumber), digits), nil
 }
 
 func (b *Bridge) logout() {
@@ -347,10 +322,10 @@ func (b *Bridge) onEvent(evt any) {
 	case *events.Receipt:
 		b.onReceipt(e)
 	case *events.ChatPresence:
-		if chat, ok := b.chatOf(e.MessageSource); ok && !e.IsFromMe {
+		if chat, ok := b.chatOf(chatRef(e.MessageSource)); ok && !e.IsFromMe {
 			name := ""
 			if e.IsGroup {
-				name = b.personName(b.phoneJID(e.Sender.ToNonAD(), e.SenderAlt), "")
+				name = b.personName(refOf(e.Sender, e.SenderAlt), "")
 			}
 			b.emit(map[string]any{"t": "typing", "jid": chat, "on": e.State == types.ChatPresenceComposing, "name": name})
 		}
@@ -365,7 +340,7 @@ func (b *Bridge) onEvent(evt any) {
 			b.markDirty()
 		}
 	case *events.Picture:
-		if chat, ok := b.chatOf(types.MessageSource{Chat: e.JID}); ok {
+		if chat, ok := b.chatOf(refOf(e.JID, types.EmptyJID)); ok {
 			file, _ := b.store.Avatar(b.ctx, chat)
 			_ = b.store.SetAvatar(b.ctx, chat, file, "", 0)
 			b.queueAvatar(chat)
@@ -373,8 +348,15 @@ func (b *Bridge) onEvent(evt any) {
 	case *events.JoinedGroup:
 		_ = b.store.SetChatName(b.ctx, e.JID.String(), e.Name)
 		b.markDirty()
-	case *events.DeleteChat, *events.ClearChat, *events.Pin, *events.Archive, *events.MarkChatAsRead, *events.DeleteForMe:
-		b.onChatAction(evt)
+	case *events.DeleteChat, *events.ClearChat, *events.Pin, *events.Archive, *events.MarkChatAsRead:
+		ref, act := chatAct(evt)
+		if chat, ok := b.chatOf(ref); ok {
+			b.applyChatAct(chat, act)
+		}
+	case *events.DeleteForMe:
+		if chat, ok := b.chatOf(refOf(e.ChatJID, types.EmptyJID)); ok {
+			b.dropMsg(chat, e.MessageID)
+		}
 	case *events.AppState:
 		if len(e.Index) > 0 && e.Index[0] == appstate.IndexCallLog {
 			b.onCallLog(e.GetCallLogAction().GetCallLogRecord())
@@ -382,122 +364,46 @@ func (b *Bridge) onEvent(evt any) {
 	}
 }
 
-// chatOf maps a message source to its chat: a group, or a 1:1 chat keyed by phone number when
-// one is known. Broadcasts, status updates and channels are not chats here.
-func (b *Bridge) chatOf(src types.MessageSource) (string, bool) {
-	chat := src.Chat.ToNonAD()
-	if chat.Server == types.GroupServer {
-		return chat.String(), true
-	}
-	if chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer {
-		return "", false
-	}
-	if chat.Server == types.HiddenUserServer {
-		alt := src.SenderAlt
-		if src.IsFromMe {
-			alt = src.RecipientAlt
-		}
-		chat = b.phoneJID(chat, alt)
-	}
-	return chat.String(), true
-}
-
-func (b *Bridge) phoneJID(lid, alt types.JID) types.JID {
-	if alt.Server == types.DefaultUserServer {
-		return alt.ToNonAD()
-	}
-	if cli := b.client(); cli != nil {
-		if pn, err := cli.Store.LIDs.GetPNForLID(b.ctx, lid); err == nil && !pn.IsEmpty() {
-			return pn.ToNonAD()
-		}
-	}
-	return lid
-}
-
+// onMessage stores what a message event means and shows it. It reports whether a chat changed.
 func (b *Bridge) onMessage(e *events.Message, history bool) bool {
-	chat, ok := b.chatOf(e.Info.MessageSource)
-	if !ok {
-		return false
-	}
-	if pm := e.Message.GetProtocolMessage(); pm != nil {
+	in := incoming(e, history)
+	r := core.Receive(in, b.facts(in.Refs()...), b.active())
+	switch r.Do {
+	case core.Edit, core.Revoke:
 		var m *Msg
 		var err error
-		id := pm.GetKey().GetID()
-		switch pm.GetType() {
-		case waE2E.ProtocolMessage_REVOKE:
-			m, err = b.store.Revoke(b.ctx, chat, id)
-		case waE2E.ProtocolMessage_MESSAGE_EDIT:
-			c := contentOf(pm.GetEditedMessage())
-			if c.Text == "" {
-				return false
-			}
-			m, err = b.store.Edit(b.ctx, chat, id, c.Text)
-		default:
-			return false
+		if r.Do == core.Revoke {
+			m, err = b.store.Revoke(b.ctx, r.Chat, r.Target)
+		} else {
+			m, err = b.store.Edit(b.ctx, r.Chat, r.Target, r.Text)
 		}
 		if err == nil && m != nil && !history {
-			b.emitMsg(chat, m)
+			b.emitMsg(r.Chat, m)
 			b.markDirty()
 		}
 		return m != nil
-	}
-	m := contentOf(e.Message)
-	if m.empty() {
-		return false
-	}
-	m.ID, m.FromMe, m.TS, m.Status = e.Info.ID, e.Info.IsFromMe, e.Info.Timestamp.Unix(), statusUnread
-	if e.Info.IsGroup && !m.FromMe {
-		sender := b.phoneJID(e.Info.Sender.ToNonAD(), e.Info.SenderAlt)
-		m.Sender, m.SenderName = sender.String(), b.personName(sender, e.Info.PushName)
-	}
-	b.saveThumb(chat, &m)
-	b.applyContext(&m, e.Message)
-	m.Text, m.Mentions = b.resolveMentions(m.Text, m.Mentions)
-	m.QuoteText, _ = b.resolveMentions(m.QuoteText, nil)
-	readNow := false
-	switch {
-	case m.FromMe && history:
-		m.Status = webStatus(e.SourceWebMsg.GetStatus())
-	case m.FromMe:
-		m.Status = statusSent
-	case history:
-		m.Status = statusRead // onHistory marks the newest ones unread again
-	case b.active() == chat:
-		m.Status, readNow = statusRead, true
-	}
-	inserted, err := b.store.Insert(b.ctx, chat, m)
-	if err != nil {
-		b.log.Errorf("store message: %v", err)
-		return false
-	}
-	if inserted && !history {
-		if m.Kind == kindImage || m.Kind == kindSticker {
-			b.fetch(chat, m.ID)
+	case core.Add:
+		b.saveThumb(r.Chat, &r.Msg)
+		inserted, err := b.store.Insert(b.ctx, r.Chat, r.Msg)
+		if err != nil {
+			b.log.Errorf("store message: %v", err)
+			return false
+		}
+		if !inserted || history {
+			return inserted
+		}
+		if r.Fetch {
+			b.fetch(r.Chat, r.Msg.ID)
 		}
 		// "new" marks a message that just arrived from someone else: the UI may notify.
-		b.emit(map[string]any{"t": "msg", "jid": chat, "msg": &m, "new": !m.FromMe})
+		b.emit(map[string]any{"t": "msg", "jid": r.Chat, "msg": &r.Msg, "new": !r.Msg.FromMe})
 		b.markDirty()
-		if readNow {
-			if cli := b.client(); cli != nil {
-				go cli.MarkRead(b.ctx, []types.MessageID{m.ID}, time.Now(), e.Info.Chat, e.Info.Sender)
-			}
+		if cli := b.client(); r.Read && cli != nil {
+			go cli.MarkRead(b.ctx, []types.MessageID{r.Msg.ID}, time.Now(), e.Info.Chat, e.Info.Sender)
 		}
+		return true
 	}
-	return inserted
-}
-
-func webStatus(s waWeb.WebMessageInfo_Status) int {
-	switch s {
-	case waWeb.WebMessageInfo_ERROR:
-		return statusFailed
-	case waWeb.WebMessageInfo_PENDING:
-		return statusPending
-	case waWeb.WebMessageInfo_DELIVERY_ACK:
-		return statusDelivered
-	case waWeb.WebMessageInfo_READ, waWeb.WebMessageInfo_PLAYED:
-		return statusRead
-	}
-	return statusSent
+	return false
 }
 
 func (b *Bridge) onHistory(e *events.HistorySync) {
@@ -505,37 +411,36 @@ func (b *Bridge) onHistory(e *events.HistorySync) {
 	if cli == nil {
 		return
 	}
-	open := ""
 	b.mu.Lock()
-	open = b.open
+	open := b.open
 	b.mu.Unlock()
 	openTouched := false
 	for _, conv := range e.Data.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
-		if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer && jid.Server != types.GroupServer) {
+		if err != nil || !core.Replyable(jid.String()) {
 			continue
 		}
-		var chat string
-		var incoming []events.Message
+		chat := ""
+		var got []core.Incoming
 		for _, hm := range conv.GetMessages() {
 			evt, err := cli.ParseWebMessage(jid, hm.GetMessage())
 			if err != nil {
 				continue
 			}
-			c, ok := b.chatOf(evt.Info.MessageSource)
+			c, ok := b.chatOf(chatRef(evt.Info.MessageSource))
 			if !ok {
 				continue
 			}
 			chat = c
 			b.onMessage(evt, true)
-			if !evt.Info.IsFromMe {
-				incoming = append(incoming, *evt)
-			}
+			got = append(got, core.Incoming{ID: evt.Info.ID, FromMe: evt.Info.IsFromMe, TS: evt.Info.Timestamp.Unix()})
 		}
 		if chat == "" {
 			continue
 		}
-		b.restoreUnread(chat, incoming, int(conv.GetUnreadCount()))
+		if err := b.store.SetIncomingStatus(b.ctx, chat, core.StillUnread(got, int(conv.GetUnreadCount())), core.StatusUnread); err != nil {
+			b.log.Warnf("unread: %v", err)
+		}
 		name := conv.GetName()
 		if name == "" {
 			name = conv.GetDisplayName()
@@ -551,105 +456,68 @@ func (b *Bridge) onHistory(e *events.HistorySync) {
 	}
 }
 
-// restoreUnread keeps a synced chat's unread count: its newest `count` incoming messages stay unread.
-func (b *Bridge) restoreUnread(chat string, incoming []events.Message, count int) {
-	sort.Slice(incoming, func(i, j int) bool { return incoming[i].Info.Timestamp.After(incoming[j].Info.Timestamp) })
-	for i := 0; i < count && i < len(incoming); i++ {
-		if _, err := b.store.db.ExecContext(b.ctx, `UPDATE messages SET status = ? WHERE chat = ? AND id = ?`,
-			statusUnread, chat, incoming[i].Info.ID); err != nil {
-			b.log.Warnf("unread: %v", err)
-		}
-	}
-}
-
 func (b *Bridge) onReceipt(e *events.Receipt) {
-	chat, ok := b.chatOf(e.MessageSource)
+	r := receipt(e)
+	status, mine, ok := r.Status()
 	if !ok {
 		return
 	}
-	read := e.Type == types.ReceiptTypeRead || e.Type == types.ReceiptTypeReadSelf
-	if e.IsFromMe {
-		// Read on another of the user's devices.
-		if !read {
-			return
+	chat, ok := b.chatOf(r.Chat)
+	if !ok {
+		return
+	}
+	if !mine {
+		if err := b.store.SetIncomingStatus(b.ctx, chat, e.MessageIDs, status); err != nil {
+			b.log.Warnf("receipt: %v", err)
 		}
+	} else {
 		for _, id := range e.MessageIDs {
-			if _, err := b.store.db.ExecContext(b.ctx, `UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 0`,
-				statusRead, chat, id); err != nil {
-				b.log.Warnf("receipt: %v", err)
+			if m, err := b.store.SetStatus(b.ctx, chat, id, status); err == nil && m != nil && m.FromMe {
+				b.emitMsg(chat, m)
 			}
-		}
-		b.markDirty()
-		return
-	}
-	status := statusDelivered
-	// In a group one member's read receipt doesn't make the message read by all, so groups stop at delivered.
-	if (read || e.Type == types.ReceiptTypePlayed) && !e.IsGroup {
-		status = statusRead
-	} else if e.Type != types.ReceiptTypeDelivered && !read && e.Type != types.ReceiptTypePlayed {
-		return
-	}
-	for _, id := range e.MessageIDs {
-		if m, err := b.store.SetStatus(b.ctx, chat, id, status); err == nil && m != nil && m.FromMe {
-			b.emitMsg(chat, m)
 		}
 	}
 	b.markDirty()
 }
 
-// nameChats fills each chat's display name: the saved contact name, then the name WhatsApp gave
-// the chat, then the person's own profile name, then the phone number.
+func (b *Bridge) onCallLog(r *waSyncAction.CallLogRecord) {
+	c, with, ok := callOf(r)
+	if !ok {
+		return
+	}
+	m, ok := c.Message()
+	if !ok {
+		return
+	}
+	// A caller WhatsApp names only by an unknown LID has no chat to show the call in.
+	chat, ok := b.chatOf(with)
+	if !ok || strings.HasSuffix(chat, "@lid") {
+		return
+	}
+	if err := b.store.PutCall(b.ctx, chat, m); err != nil {
+		b.log.Errorf("store call: %v", err)
+		return
+	}
+	b.emitMsg(chat, &m)
+	b.markDirty()
+}
+
+// nameChats fills each chat's display name.
 func (b *Bridge) nameChats(chats []Chat) {
-	cli := b.client()
 	var contacts map[types.JID]types.ContactInfo
-	if cli != nil {
+	if cli := b.client(); cli != nil {
 		contacts = b.allContacts(cli)
 	}
+	me := b.account()
 	for i := range chats {
-		jid, err := types.ParseJID(chats[i].JID)
-		if err != nil {
-			continue
-		}
-		if cli != nil && cli.Store.ID != nil && jid.User == cli.Store.ID.User {
-			// The chat with yourself, as WhatsApp names it.
-			name := strings.TrimLeft(cli.Store.PushName, "@")
-			if name == "" {
-				name = phoneLabel(jid)
-			}
-			chats[i].Name = name + " (You)"
-			continue
-		}
-		if jid.Server == types.GroupServer {
-			if chats[i].Name == "" {
-				chats[i].Name = "Grup"
-			}
-			continue
-		}
-		c := contacts[jid]
-		if redacted(chats[i].Name) {
-			chats[i].Name = ""
-		}
-		if redacted(c.PushName) {
-			c.PushName = ""
-		}
-		switch {
-		case c.FullName != "":
-			chats[i].Name = c.FullName
-		case c.FirstName != "":
-			chats[i].Name = c.FirstName
-		case chats[i].Name != "":
-		case c.BusinessName != "":
-			chats[i].Name = c.BusinessName
-		case c.PushName != "":
-			chats[i].Name = c.PushName
-		default:
-			chats[i].Name = phoneLabel(jid)
+		if jid, err := types.ParseJID(chats[i].JID); err == nil {
+			chats[i].Name = core.ChatName(chats[i], contactOf(contacts[jid]), me)
 		}
 	}
 }
 
-func (b *Bridge) nameOf(jid types.JID, fallback string) string {
-	chats := []Chat{{JID: jid.String(), Name: fallback}}
+func (b *Bridge) nameOf(jid string) string {
+	chats := []Chat{{JID: jid}}
 	b.nameChats(chats)
 	return chats[0].Name
 }
@@ -662,6 +530,9 @@ func (b *Bridge) allContacts(cli *whatsmeow.Client) map[types.JID]types.ContactI
 	if !stale && cached != nil {
 		return cached
 	}
+	if cli.Store.Contacts == nil { // no account linked yet
+		return cached
+	}
 	all, err := cli.Store.Contacts.GetAllContacts(b.ctx)
 	if err != nil {
 		return cached
@@ -670,24 +541,6 @@ func (b *Bridge) allContacts(cli *whatsmeow.Client) map[types.JID]types.ContactI
 	b.contacts, b.contactsStale = all, false
 	b.mu.Unlock()
 	return all
-}
-
-// personName names a group member: the saved contact name, else their profile name, else the
-// push name the message carried, else the number.
-func (b *Bridge) personName(jid types.JID, push string) string {
-	if cli := b.client(); cli != nil {
-		if c, err := cli.Store.Contacts.GetContact(b.ctx, jid); err == nil {
-			for _, n := range []string{c.FullName, c.FirstName, c.PushName, c.BusinessName} {
-				if n != "" && !redacted(n) {
-					return n
-				}
-			}
-		}
-	}
-	if push != "" && !redacted(push) {
-		return push
-	}
-	return phoneLabel(jid)
 }
 
 // syncGroups names every group the account is in.
@@ -701,14 +554,4 @@ func (b *Bridge) syncGroups(cli *whatsmeow.Client) {
 		_ = b.store.SetChatName(b.ctx, g.JID.String(), g.Name)
 	}
 	b.markDirty()
-}
-
-// redacted reports a name WhatsApp masked, such as "+62∙∙∙∙∙∙44".
-func redacted(name string) bool { return strings.ContainsAny(name, "∙•") }
-
-func phoneLabel(jid types.JID) string {
-	if jid.Server == types.DefaultUserServer {
-		return "+" + jid.User
-	}
-	return jid.User
 }

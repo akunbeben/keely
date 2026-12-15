@@ -1,5 +1,8 @@
 package main
 
+// Scheduled messages: the bridge keeps them, and sends them at their time. What may happen to
+// one is the core's to say (core/schedule.go); every change goes through changeScheduled.
+
 import (
 	"context"
 	"crypto/rand"
@@ -11,57 +14,44 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+
+	"keely/bridge/core"
 )
-
-// Scheduled message states. A sent one is deleted: the real messages take its place.
-const (
-	schedWaiting = "waiting"
-	schedSending = "sending" // claimed: its parts are going out
-	schedMissed  = "missed"  // its time passed while the app was closed or offline
-	schedFailed  = "failed"  // a part didn't go; sending again resumes from it
-	schedUnknown = "unknown" // the app stopped while sending a part: it may or may not have gone
-)
-
-// A message waiting more than this past its time is not sent on its own: a late "selamat
-// pagi" is worse than none, so the user decides.
-const schedGrace = 10 * time.Minute
-
-// Scheduled is a message to send later: its files, the first carrying the text as caption, or
-// the text alone. `part` counts the parts already sent, so a retry never repeats one.
-type Scheduled struct {
-	ID       string   `json:"id"`
-	JID      string   `json:"jid"`
-	Text     string   `json:"text"`
-	Reply    string   `json:"reply,omitempty"`
-	Mentions []member `json:"mentions,omitempty"`
-	Files    []string `json:"files,omitempty"`
-	At       int64    `json:"at"`
-	State    string   `json:"state"`
-	part     int
-	msgID    string // the part in flight
-}
-
-func (m Scheduled) parts() int { return max(len(m.Files), 1) }
 
 func (s *Store) AddScheduled(ctx context.Context, m Scheduled) error {
 	mentions, _ := json.Marshal(m.Mentions)
 	files, _ := json.Marshal(m.Files)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO scheduled (id, chat, text, reply, mentions, files, at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.JID, m.Text, m.Reply, string(mentions), string(files), m.At, schedWaiting)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO scheduled (id, chat, text, reply, mentions, files, at, state, part, msg_id, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.JID, m.Text, m.Reply, string(mentions), string(files), m.At, m.State, m.Part, m.MsgID, m.Rev)
 	return err
 }
 
-// UpdateScheduled rewrites a message not yet started, as waiting at its new time.
-func (s *Store) UpdateScheduled(ctx context.Context, m Scheduled) (bool, error) {
+// SaveScheduled stores a message changed from version m.Rev, as the next one. ok is false when
+// someone else changed or deleted it meanwhile, and nothing is stored.
+func (s *Store) SaveScheduled(ctx context.Context, m Scheduled) (next Scheduled, ok bool, err error) {
 	mentions, _ := json.Marshal(m.Mentions)
 	files, _ := json.Marshal(m.Files)
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled SET text = ?, reply = ?, mentions = ?, files = ?, at = ?, state = ?, msg_id = ''
-		WHERE id = ? AND state != ? AND part = 0`, m.Text, m.Reply, string(mentions), string(files), m.At, schedWaiting, m.ID, schedSending)
+	res, err := s.db.ExecContext(ctx, `UPDATE scheduled SET text = ?, reply = ?, mentions = ?, files = ?, at = ?, state = ?, part = ?, msg_id = ?, rev = rev + 1
+		WHERE id = ? AND rev = ?`, m.Text, m.Reply, string(mentions), string(files), m.At, m.State, m.Part, m.MsgID, m.ID, m.Rev)
+	if err != nil {
+		return m, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		m.Rev++
+	}
+	return m, n == 1, nil
+}
+
+// DeleteScheduled removes a message still at version m.Rev.
+func (s *Store) DeleteScheduled(ctx context.Context, m Scheduled) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM scheduled WHERE id = ? AND rev = ?`, m.ID, m.Rev)
 	if err != nil {
 		return false, err
 	}
@@ -69,12 +59,12 @@ func (s *Store) UpdateScheduled(ctx context.Context, m Scheduled) (bool, error) 
 	return n == 1, nil
 }
 
-const schedCols = `id, chat, text, reply, mentions, files, at, state, msg_id, part`
+const schedCols = `id, chat, text, reply, mentions, files, at, state, msg_id, part, rev`
 
 func scanScheduled(row interface{ Scan(...any) error }) (Scheduled, error) {
 	var m Scheduled
 	var mentions, files string
-	err := row.Scan(&m.ID, &m.JID, &m.Text, &m.Reply, &mentions, &files, &m.At, &m.State, &m.msgID, &m.part)
+	err := row.Scan(&m.ID, &m.JID, &m.Text, &m.Reply, &mentions, &files, &m.At, &m.State, &m.MsgID, &m.Part, &m.Rev)
 	_ = json.Unmarshal([]byte(mentions), &m.Mentions)
 	_ = json.Unmarshal([]byte(files), &m.Files)
 	return m, err
@@ -106,93 +96,83 @@ func (s *Store) GetScheduled(ctx context.Context, id string) (*Scheduled, error)
 	return &m, err
 }
 
-// ClaimScheduled moves a waiting message to sending. Only one caller wins, so a message is
-// never sent twice on its own.
-func (s *Store) ClaimScheduled(ctx context.Context, id string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled SET state = ? WHERE id = ? AND state = ?`, schedSending, id, schedWaiting)
-	if err != nil {
-		return false, err
+// errSchedGone means no scheduled message has the id: it was sent or cancelled.
+var errSchedGone = errors.New("this message was already sent or cancelled")
+
+// changeScheduled stores what `decide` makes of a message. When someone changes the message
+// first, it decides again from the new version.
+func (b *Bridge) changeScheduled(id string, decide func(Scheduled) (Scheduled, error)) (Scheduled, error) {
+	return b.settleScheduled(id, func(m Scheduled) (Scheduled, bool, error) {
+		next, err := decide(m)
+		if err != nil {
+			return m, false, err
+		}
+		return b.store.SaveScheduled(b.ctx, next)
+	})
+}
+
+// removeScheduled deletes a message unless `refuse` objects, and returns it as it was. Its files stay.
+func (b *Bridge) removeScheduled(id string, refuse func(Scheduled) error) (Scheduled, error) {
+	return b.settleScheduled(id, func(m Scheduled) (Scheduled, bool, error) {
+		if err := refuse(m); err != nil {
+			return m, false, err
+		}
+		ok, err := b.store.DeleteScheduled(b.ctx, m)
+		return m, ok, err
+	})
+}
+
+func (b *Bridge) settleScheduled(id string, try func(Scheduled) (Scheduled, bool, error)) (Scheduled, error) {
+	for {
+		m, err := b.store.GetScheduled(b.ctx, id)
+		if err != nil {
+			return Scheduled{}, err
+		}
+		if m == nil {
+			return Scheduled{}, errSchedGone
+		}
+		if next, ok, err := try(*m); ok || err != nil {
+			return next, err
+		}
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
-}
-
-// SetSchedPart records progress: `part` parts sent, and the ID of the one in flight ("" for none).
-func (s *Store) SetSchedPart(ctx context.Context, id string, part int, msgID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE scheduled SET part = ?, msg_id = ? WHERE id = ?`, part, msgID, id)
-	return err
-}
-
-// MissOverdue marks waiting messages whose time passed before `cutoff` as missed.
-func (s *Store) MissOverdue(ctx context.Context, cutoff int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled SET state = ? WHERE state = ? AND at < ?`, schedMissed, schedWaiting, cutoff)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
-func (s *Store) SetScheduledState(ctx context.Context, id, state string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE scheduled SET state = ? WHERE id = ?`, state, id)
-	return err
-}
-
-// SendScheduledNow makes a message due now, whatever happened to it before, unless it's sending.
-func (s *Store) SendScheduledNow(ctx context.Context, id string, now int64) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE scheduled SET at = ?, state = ?, msg_id = '' WHERE id = ? AND state != ?`, now, schedWaiting, id, schedSending)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
-}
-
-// DeleteScheduled removes a scheduled message, unless it's sending. `force` removes it anyway,
-// once it was sent.
-func (s *Store) DeleteScheduled(ctx context.Context, id string, force bool) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM scheduled WHERE id = ? AND (? OR state != ?)`, id, force, schedSending)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
 }
 
 // msgDir is where a scheduled message keeps its files.
 func (b *Bridge) msgDir(id string) string { return filepath.Join(b.schedDir, id) }
 
 // keepFiles copies the files a scheduled message sends into its folder, so moving or deleting
-// the originals before it goes changes nothing. Files already there stay; the rest of the
-// folder is removed.
+// the originals before it goes changes nothing. Files already there stay.
 func (b *Bridge) keepFiles(id string, paths []string) ([]string, error) {
 	dir := b.msgDir(id)
 	out := make([]string, 0, len(paths))
-	kept := map[string]bool{}
 	stamp := time.Now().UnixNano()
 	for i, p := range paths {
 		if rel, err := filepath.Rel(dir, p); err == nil && !strings.HasPrefix(rel, "..") {
 			out = append(out, p)
-			kept[strings.SplitN(rel, string(os.PathSeparator), 2)[0]] = true
 			continue
 		}
 		if err := checkUpload(p); err != nil {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
-		sub := fmt.Sprintf("%d-%d", stamp, i)
-		dst := filepath.Join(dir, sub, filepath.Base(p))
+		dst := filepath.Join(dir, fmt.Sprintf("%d-%d", stamp, i), filepath.Base(p))
 		if err := copyFile(p, dst); err != nil {
 			return nil, fmt.Errorf("Couldn't save %s.", filepath.Base(p))
 		}
-		kept[sub] = true
 		out = append(out, dst)
 	}
+	return out, nil
+}
+
+// pruneFiles removes what a message's folder holds besides its files, once those are stored.
+func (b *Bridge) pruneFiles(m Scheduled) {
+	dir := b.msgDir(m.ID)
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if !kept[e.Name()] {
-			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		sub := filepath.Join(dir, e.Name())
+		if !slices.ContainsFunc(m.Files, func(f string) bool { return filepath.Dir(f) == sub }) {
+			_ = os.RemoveAll(sub)
 		}
 	}
-	return out, nil
 }
 
 func copyFile(src, dst string) error {
@@ -229,36 +209,38 @@ func (b *Bridge) sweepFiles() {
 	}
 }
 
-// recoverScheduled settles messages a previous run left sending. A part WhatsApp took counts
-// as sent; one it may not have makes the message unknown, for the user to check.
+// recoverScheduled settles messages a previous run left sending.
 func (b *Bridge) recoverScheduled() {
-	items, err := b.store.ListScheduled(b.ctx, schedSending)
+	items, err := b.store.ListScheduled(b.ctx, core.SchedSending)
 	if err != nil {
 		b.log.Errorf("scheduled: %v", err)
 		return
 	}
 	for _, m := range items {
-		part, state := m.part, schedFailed
-		if m.msgID != "" {
-			if got, err := b.store.Get(b.ctx, m.JID, m.msgID); err == nil && got != nil && got.Status >= statusSent {
-				part++
-			} else {
-				state = schedUnknown
-			}
+		took := false
+		if m.MsgID != "" {
+			got, err := b.store.Get(b.ctx, m.JID, m.MsgID)
+			took = err == nil && got != nil && got.Status >= core.StatusSent
 		}
-		if part >= m.parts() {
-			b.dropScheduled(m.ID)
-			continue
-		}
-		_ = b.store.SetSchedPart(b.ctx, m.ID, part, "")
-		_ = b.store.SetScheduledState(b.ctx, m.ID, state)
+		b.finishScheduled(m.Recover(took))
 	}
 }
 
-// dropScheduled deletes a sent message's row and files.
-func (b *Bridge) dropScheduled(id string) {
-	_, _ = b.store.DeleteScheduled(b.ctx, id, true)
-	_ = os.RemoveAll(b.msgDir(id))
+// finishScheduled stores a message that stopped sending, or drops it with its files when all of
+// it went.
+func (b *Bridge) finishScheduled(m Scheduled) {
+	var err error
+	if m.Done() {
+		var ok bool
+		if ok, err = b.store.DeleteScheduled(b.ctx, m); ok {
+			_ = os.RemoveAll(b.msgDir(m.ID))
+		}
+	} else {
+		_, _, err = b.store.SaveScheduled(b.ctx, m)
+	}
+	if err != nil {
+		b.log.Errorf("scheduled %s: %v", m.ID, err)
+	}
 }
 
 func (b *Bridge) wakeSchedule() {
@@ -268,8 +250,8 @@ func (b *Bridge) wakeSchedule() {
 	}
 }
 
-// scheduleLoop sends due messages while connected. It runs once per bridge, so only it
-// claims and sends messages, one at a time, in order.
+// scheduleLoop sends due messages while connected. It runs once per bridge, so only it claims
+// and sends messages, one at a time, in order.
 func (b *Bridge) scheduleLoop() {
 	b.recoverScheduled()
 	b.sweepFiles()
@@ -286,28 +268,33 @@ func (b *Bridge) scheduleLoop() {
 }
 
 func (b *Bridge) runSchedule(now time.Time) {
-	changed := false
-	if n, err := b.store.MissOverdue(b.ctx, now.Add(-schedGrace).Unix()); err != nil {
+	items, err := b.store.ListScheduled(b.ctx, core.SchedWaiting)
+	if err != nil {
 		b.log.Errorf("scheduled: %v", err)
-	} else if n > 0 {
-		changed = true
+		return
 	}
-	cli := b.client()
-	if cli != nil && cli.IsLoggedIn() {
-		items, err := b.store.ListScheduled(b.ctx, schedWaiting)
+	changed := false
+	for _, m := range items {
+		cli := b.client()
+		next, acts := m.Tick(now, cli != nil && cli.IsLoggedIn())
+		if !acts {
+			continue
+		}
+		// Only one caller claims a version, so a message is never sent twice on its own, and one
+		// edited since the list was read goes as it is now, on the next run.
+		next, ok, err := b.store.SaveScheduled(b.ctx, next)
 		if err != nil {
 			b.log.Errorf("scheduled: %v", err)
+			continue
 		}
-		for _, s := range items {
-			if s.At > now.Unix() {
-				break
-			}
-			if ok, err := b.store.ClaimScheduled(b.ctx, s.ID); err != nil || !ok {
-				continue
-			}
+		if !ok {
+			b.wakeSchedule()
+			continue
+		}
+		changed = true
+		if next.State == core.SchedSending {
 			b.emitScheduled()
-			b.sendScheduled(cli, s)
-			changed = true
+			b.sendScheduled(cli, next)
 		}
 	}
 	if changed {
@@ -316,42 +303,47 @@ func (b *Bridge) runSchedule(now time.Time) {
 }
 
 // sendScheduled sends a claimed message's remaining parts in order, recording each before it
-// goes and after WhatsApp takes it.
-func (b *Bridge) sendScheduled(cli *whatsmeow.Client, s Scheduled) {
-	jid, err := types.ParseJID(s.JID)
+// goes and after WhatsApp takes it. When a record can't be stored it stops: at the next start,
+// recovery looks at what WhatsApp took.
+func (b *Bridge) sendScheduled(cli *whatsmeow.Client, m Scheduled) {
+	jid, err := types.ParseJID(m.JID)
 	if err != nil {
-		_ = b.store.SetScheduledState(b.ctx, s.ID, schedFailed)
+		b.finishScheduled(m.Failed())
 		return
 	}
-	for i := s.part; i < s.parts(); i++ {
+	save := func(next Scheduled) bool {
+		saved, ok, err := b.store.SaveScheduled(b.ctx, next)
+		if !ok {
+			b.log.Errorf("scheduled %s not recorded: %v", m.ID, err)
+			return false
+		}
+		m = saved
+		return true
+	}
+	for !m.Done() {
 		id := cli.GenerateMessageID()
-		if err := b.store.SetSchedPart(b.ctx, s.ID, i, id); err != nil {
-			_ = b.store.SetScheduledState(b.ctx, s.ID, schedFailed)
+		if !save(m.Sending(id)) {
 			return
 		}
-		// The text goes with the first part: as its caption, or alone.
-		text, reply, mentions := "", "", []member(nil)
-		if i == 0 {
-			text, reply, mentions = s.Text, s.Reply, s.Mentions
-		}
-		if len(s.Files) == 0 {
-			m, msg := b.buildText(cli, jid, text, reply, mentions)
-			m.ID = id
-			if err = b.showOutgoing(s.JID, &m); err == nil {
-				err = b.deliver(cli, jid, id, msg)
+		file, text, reply, tags := m.Piece(m.Part)
+		if file == "" {
+			out := b.compose(core.Draft{ID: id, Chat: m.JID, Text: text, Tags: tags}, reply)
+			if err = b.showOutgoing(m.JID, &out.Msg); err == nil {
+				err = b.deliver(cli, jid, id, textProto(out))
 			}
 		} else {
-			err = b.sendFileAs(cli, jid, s.Files[i], text, reply, mentions, id)
+			err = b.sendFileAs(cli, jid, file, text, reply, tags, id)
 		}
 		if err != nil {
-			_ = b.store.SetSchedPart(b.ctx, s.ID, i, "")
-			_ = b.store.SetScheduledState(b.ctx, s.ID, schedFailed)
+			b.finishScheduled(m.Failed())
 			b.fail("Scheduled message failed: " + err.Error())
 			return
 		}
-		_ = b.store.SetSchedPart(b.ctx, s.ID, i+1, "")
+		if !save(m.Sent()) {
+			return
+		}
 	}
-	b.dropScheduled(s.ID)
+	b.finishScheduled(m)
 }
 
 func (b *Bridge) emitScheduled() {
@@ -363,55 +355,75 @@ func (b *Bridge) emitScheduled() {
 	b.emit(map[string]any{"t": "scheduled", "items": items})
 }
 
+// addScheduled queues a message, with copies of its files.
+func (b *Bridge) addScheduled(m Scheduled) (Scheduled, error) {
+	m, err := core.NewScheduled(m)
+	if err != nil {
+		return m, err
+	}
+	raw := make([]byte, 8)
+	_, _ = rand.Read(raw)
+	m.ID = hex.EncodeToString(raw)
+	if len(m.Files) > 0 {
+		m.Files, err = b.keepFiles(m.ID, m.Files)
+	}
+	if err == nil {
+		err = b.store.AddScheduled(b.ctx, m)
+	}
+	if err != nil {
+		_ = os.RemoveAll(b.msgDir(m.ID))
+		return m, err
+	}
+	b.scheduleChanged()
+	return m, nil
+}
+
+// scheduleChanged shows the list as it is now and lets due messages go.
+func (b *Bridge) scheduleChanged() {
+	b.emitScheduled()
+	b.wakeSchedule()
+}
+
 // scheduleCmd runs the UI's schedule, schedule_update, schedule_send and schedule_cancel
 // commands. Cancel with `on` keeps the files: they went back into the draft.
 func (b *Bridge) scheduleCmd(c command) {
+	to := Scheduled{JID: c.JID, Text: c.Text, Reply: c.Reply, Mentions: c.Mentions, Files: c.Files, At: c.At}
+	var err error
 	switch c.C {
-	case "schedule", "schedule_update":
-		if _, err := types.ParseJID(c.JID); err != nil || (strings.TrimSpace(c.Text) == "" && len(c.Files) == 0) {
-			return
-		}
-		m := Scheduled{ID: c.ID, JID: c.JID, Text: strings.TrimSpace(c.Text), Reply: c.Reply, Mentions: c.Mentions, At: c.At}
-		if c.C == "schedule" {
-			raw := make([]byte, 8)
-			_, _ = rand.Read(raw)
-			m.ID = hex.EncodeToString(raw)
-		} else if cur, err := b.store.GetScheduled(b.ctx, c.ID); err != nil || cur == nil || cur.State == schedSending || cur.part > 0 {
-			b.fail("This message has already started sending.")
-			return
-		}
-		files, err := b.keepFiles(m.ID, c.Files)
-		if err != nil {
-			if c.C == "schedule" {
-				_ = os.RemoveAll(b.msgDir(m.ID))
+	case "schedule":
+		_, err = b.addScheduled(to)
+	case "schedule_update":
+		kept := false
+		_, err = b.changeScheduled(c.ID, func(m Scheduled) (Scheduled, error) {
+			next, err := m.Rewrite(to)
+			if err == nil && !kept {
+				if to.Files, err = b.keepFiles(c.ID, to.Files); err == nil {
+					next.Files, kept = to.Files, true
+				}
 			}
-			b.fail(err.Error())
-			return
-		}
-		m.Files = files
-		if c.C == "schedule" {
-			err = b.store.AddScheduled(b.ctx, m)
-		} else if ok, uerr := b.store.UpdateScheduled(b.ctx, m); uerr != nil || !ok {
-			err = errors.New("this message has already started sending")
-		}
-		if err != nil {
-			b.fail("Couldn't save the schedule: " + err.Error())
-			return
+			return next, err
+		})
+		// Saved or not, keep only the files of the message as it is stored.
+		if m, gerr := b.store.GetScheduled(b.ctx, c.ID); gerr == nil && m != nil {
+			b.pruneFiles(*m)
 		}
 	case "schedule_send":
-		if ok, err := b.store.SendScheduledNow(b.ctx, c.ID, time.Now().Unix()); err != nil || !ok {
-			b.fail("This message is being sent.")
-			return
-		}
+		_, err = b.changeScheduled(c.ID, func(m Scheduled) (Scheduled, error) { return m.SendNow(time.Now()) })
 	case "schedule_cancel":
-		if ok, err := b.store.DeleteScheduled(b.ctx, c.ID, false); err != nil || !ok {
-			b.fail("This message was already sent.")
-			return
-		}
-		if !c.On {
+		if _, err = b.removeScheduled(c.ID, Scheduled.Discard); err == nil && !c.On {
 			_ = os.RemoveAll(b.msgDir(c.ID))
 		}
 	}
-	b.emitScheduled()
-	b.wakeSchedule()
+	switch {
+	case errors.Is(err, core.ErrSending):
+		b.fail("This message is being sent.")
+	case errors.Is(err, core.ErrPartSent):
+		b.fail("Part of this message was already sent.")
+	case errors.Is(err, errSchedGone):
+		b.fail("This message was already sent.")
+	case err != nil:
+		b.fail(err.Error())
+	default:
+		b.scheduleChanged()
+	}
 }

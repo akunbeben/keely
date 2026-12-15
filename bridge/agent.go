@@ -10,9 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +19,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,8 +27,9 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
-	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 // agent.sock serves every tool. agent-ro.sock serves only the read tools, for agents that must
@@ -209,8 +209,24 @@ func (b *Bridge) agentCall(req agentReq, readOnly bool) (json.RawMessage, error)
 		res, err = b.agentReadNew(req)
 	case "whoami":
 		res, err = b.agentWhoami(req)
+	case "list_members":
+		res, err = b.agentListMembers(req)
+	case "list_scheduled":
+		res, err = b.agentListScheduled(req)
+	case "read_draft":
+		res, err = b.agentReadDraft(req)
 	case "draft_reply":
 		res, err = b.agentDraft(req)
+	case "update_scheduled":
+		res, err = b.agentUpdateScheduled(req)
+	case "cancel_scheduled":
+		res, err = b.agentCancelScheduled(req)
+	case "download_media":
+		res, err = b.agentDownload(req)
+	case "start_chat":
+		res, err = b.agentStartChat(req)
+	case "organize_chat":
+		res, err = b.agentOrganize(req)
 	case "schedule_message":
 		res, err = b.agentSchedule(req)
 	default:
@@ -292,14 +308,17 @@ type agentChat struct {
 	LastSender  string `json:"last_sender,omitempty"`
 	LastAt      string `json:"last_at,omitempty"`
 	Unread      int    `json:"unread,omitempty"`
-	NeedsReply  bool   `json:"needs_reply,omitempty"`
-	Pinned      bool   `json:"pinned,omitempty"`
-	Archived    bool   `json:"archived,omitempty"`
+	// Marked unread by hand, with no unread message.
+	MarkedUnread bool `json:"marked_unread,omitempty"`
+	NeedsReply   bool `json:"needs_reply,omitempty"`
+	Pinned       bool `json:"pinned,omitempty"`
+	Archived     bool `json:"archived,omitempty"`
 }
 
 func (b *Bridge) agentListChats(req agentReq) (any, error) {
 	var a struct {
 		Filter   string `json:"filter"`
+		Query    string `json:"query"`
 		Archived bool   `json:"include_archived"`
 		Limit    int    `json:"limit"`
 	}
@@ -318,7 +337,8 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 	limit := clamp(a.Limit, 50, 500)
 	out := []agentChat{}
 	for _, c := range chats {
-		if (c.Archived && !a.Archived) || (a.Filter == "unread" && c.Unread == 0 && !c.MarkedUnread) || (a.Filter == "needs_reply" && !c.NeedsReply) {
+		// A search finds archived chats too, as it does in the app.
+		if (a.Query != "" && !c.Matches(a.Query)) || (c.Archived && !a.Archived && a.Query == "") || (a.Filter == "unread" && c.Unread == 0 && !c.MarkedUnread) || (a.Filter == "needs_reply" && !c.NeedsReply) {
 			continue
 		}
 		if len(out) == limit {
@@ -326,7 +346,7 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 		}
 		out = append(out, agentChat{JID: c.JID, Name: c.Name, Group: strings.HasSuffix(c.JID, "@g.us"),
 			LastMessage: describe(c.LastKind, c.LastText, ""), LastFromMe: c.LastFromMe, LastSender: c.LastSender,
-			LastAt: stamp(c.LastTS), Unread: c.Unread, NeedsReply: c.NeedsReply, Pinned: c.Pinned, Archived: c.Archived})
+			LastAt: stamp(c.LastTS), Unread: c.Unread, MarkedUnread: c.MarkedUnread, NeedsReply: c.NeedsReply, Pinned: c.Pinned, Archived: c.Archived})
 	}
 	return out, nil
 }
@@ -356,24 +376,25 @@ type agentMsg struct {
 	MentionsMe  bool     `json:"mentions_me,omitempty"`
 	Edited      bool     `json:"edited,omitempty"`
 	Forwarded   bool     `json:"forwarded,omitempty"`
+	// How far the user's own message got: pending, sent, delivered, read or failed.
+	Status string `json:"status,omitempty"`
 }
+
+var statusNames = map[int]string{core.StatusFailed: "failed", core.StatusPending: "pending", core.StatusSent: "sent", core.StatusDelivered: "delivered", core.StatusRead: "read"}
 
 func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
 	a := agentMsg{ID: m.ID, At: stamp(m.TS), FromMe: m.FromMe, Text: describe(m.Kind, m.Text, m.Caption), Kind: m.Kind,
 		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, MentionJIDs: m.MentionJIDs, Edited: m.Edited, Forwarded: m.Forwarded}
-	if cli := b.client(); cli != nil && cli.Store.ID != nil {
-		for _, j := range m.MentionJIDs {
-			user, _, _ := strings.Cut(j, "@")
-			if user == cli.Store.ID.User || (!cli.Store.LID.IsEmpty() && user == cli.Store.LID.User) {
-				a.MentionsMe = true
-			}
-		}
-	}
+	me := b.account()
+	a.MentionsMe = slices.ContainsFunc(m.MentionJIDs, func(j string) bool { return me.Is(core.User(j)) })
 	switch {
 	case m.FromMe:
 		a.From = "me"
-		if cli := b.client(); cli != nil && cli.Store.ID != nil {
-			a.SenderJID, a.SenderName = cli.Store.ID.ToNonAD().String(), cli.Store.PushName
+		if m.Kind != core.KindCall {
+			a.Status = statusNames[m.Status]
+		}
+		if me.Phone != "" {
+			a.SenderJID, a.SenderName = me.JID(), me.Name
 		}
 	case m.Sender != "":
 		a.SenderJID, a.SenderName, a.From = m.Sender, m.SenderName, m.SenderName
@@ -386,12 +407,12 @@ func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
 		a.From = c.Name
 	}
 	switch m.Kind {
-	case kindImage, kindVideo:
+	case core.KindImage, core.KindVideo:
 		a.Caption = m.Text
-	case kindDocument:
+	case core.KindDocument:
 		a.Filename, a.Caption = m.Text, m.Caption
 	}
-	if m.Kind == kindImage || m.Kind == kindVideo || m.Kind == kindDocument || m.Kind == kindSticker || m.Kind == kindAudio {
+	if m.HasMedia() {
 		if _, blob, err := b.store.Media(b.ctx, c.JID, m.ID); err == nil {
 			a.Mime = storedMime(m.Kind, blob)
 		}
@@ -414,15 +435,15 @@ func storedMime(kind string, blob []byte) string {
 		GetMimetype() string
 	}
 	switch kind {
-	case kindImage:
+	case core.KindImage:
 		m = &waE2E.ImageMessage{}
-	case kindVideo:
+	case core.KindVideo:
 		m = &waE2E.VideoMessage{}
-	case kindDocument:
+	case core.KindDocument:
 		m = &waE2E.DocumentMessage{}
-	case kindSticker:
+	case core.KindSticker:
 		m = &waE2E.StickerMessage{}
-	case kindAudio:
+	case core.KindAudio:
 		m = &waE2E.AudioMessage{}
 	default:
 		return ""
@@ -494,13 +515,13 @@ func (b *Bridge) agentWhoami(req agentReq) (any, error) {
 	if err := parseArgs(req, &struct{}{}); err != nil {
 		return nil, err
 	}
-	cli := b.client()
-	if cli == nil || cli.Store.ID == nil {
+	me := b.account()
+	if me.Phone == "" {
 		return nil, errors.New("no WhatsApp account is linked: open Keely and link the phone first")
 	}
-	out := map[string]string{"jid": cli.Store.ID.ToNonAD().String(), "name": cli.Store.PushName}
-	if !cli.Store.LID.IsEmpty() {
-		out["lid"] = cli.Store.LID.ToNonAD().String()
+	out := map[string]string{"jid": me.JID(), "name": me.Name}
+	if me.LID != "" {
+		out["lid"] = me.LID + "@lid"
 	}
 	return out, nil
 }
@@ -560,15 +581,36 @@ func (b *Bridge) agentReadNew(req agentReq) (any, error) {
 
 func (b *Bridge) agentSearch(req agentReq) (any, error) {
 	var a struct {
-		Query string `json:"query"`
-		JID   string `json:"jid"`
-		Limit int    `json:"limit"`
+		Query  string `json:"query"`
+		JID    string `json:"jid"`
+		From   string `json:"from"`
+		Kind   string `json:"kind"`
+		After  string `json:"after"`
+		Before string `json:"before"`
+		Limit  int    `json:"limit"`
 	}
 	if err := parseArgs(req, &a); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(a.Query) == "" {
-		return nil, errors.New("query is empty")
+	f := searchFilter{query: strings.TrimSpace(a.Query), chat: a.JID, kind: a.Kind}
+	if f.query == "" && a.From == "" && a.Kind == "" && a.After == "" && a.Before == "" {
+		return nil, errors.New("give a query or a filter")
+	}
+	if a.Kind != "" && !slices.Contains(searchKinds, a.Kind) {
+		return nil, errors.New("kind must be one of " + strings.Join(searchKinds, ", "))
+	}
+	for _, t := range []struct {
+		name, v string
+		to      *int64
+	}{{"after", a.After, &f.after}, {"before", a.Before, &f.before}} {
+		if t.v == "" {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339, t.v)
+		if err != nil {
+			return nil, errors.New(t.name + " must be an RFC 3339 time with an offset, such as 2026-12-16T08:00:00+07:00")
+		}
+		*t.to = at.Unix()
 	}
 	chats, err := b.visibleChats(req.Hide)
 	if err != nil {
@@ -583,113 +625,32 @@ func (b *Bridge) agentSearch(req agentReq) (any, error) {
 			return nil, fmt.Errorf("unknown chat %q: use a jid from list_chats", a.JID)
 		}
 	}
-	limit := clamp(a.Limit, 20, 100)
-	out := []chatMsg{}
-	// Hidden chats are skipped here rather than in SQL, so fetch more and stop at the limit.
-	found, err := b.store.Search(b.ctx, strings.TrimSpace(a.Query), a.JID, limit+200)
+	switch from := strings.TrimSpace(a.From); {
+	case from == "":
+	case strings.EqualFold(from, "me"):
+		f.fromMe = true
+	default:
+		// A 1:1 chat's messages don't name their sender: the chat does.
+		f.from = from
+		if strings.Contains(from, "@") {
+			f.from = b.person(from)
+		}
+		for _, c := range chats {
+			if !strings.HasSuffix(c.JID, "@g.us") && (c.JID == f.from || (!strings.Contains(from, "@") && strings.Contains(strings.ToLower(c.Name), strings.ToLower(from)))) {
+				f.fromChats = append(f.fromChats, c.JID)
+			}
+		}
+	}
+	found, err := b.store.Search(b.ctx, f, clamp(a.Limit, 20, 100), func(chat string) bool { _, ok := byJID[chat]; return ok })
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range found {
-		c, ok := byJID[f.chat]
-		if !ok {
-			continue
-		}
-		out = append(out, chatMsg{b.toAgentMsg(c, f.Msg), c.JID, c.Name})
-		if len(out) == limit {
-			break
-		}
+	out := []chatMsg{}
+	for _, m := range found {
+		c := byJID[m.chat]
+		out = append(out, chatMsg{b.toAgentMsg(c, m.Msg), c.JID, c.Name})
 	}
 	return out, nil
-}
-
-// replyTarget checks a chat the agent writes to: visible, and a person or a group.
-func (b *Bridge) replyTarget(jid, text string, hide []string) (Chat, string, error) {
-	if b.offline {
-		return Chat{}, "", errAppClosed
-	}
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return Chat{}, "", errors.New("text is empty")
-	}
-	c, err := b.findChat(jid, hide)
-	if err != nil {
-		return Chat{}, "", err
-	}
-	if !replyable(c.JID) {
-		return Chat{}, "", errors.New("this chat takes no messages")
-	}
-	return c, text, nil
-}
-
-// agentDraft puts text in the chat's composer. The user reads it there and sends it, or not.
-func (b *Bridge) agentDraft(req agentReq) (any, error) {
-	var a struct {
-		JID  string `json:"jid"`
-		Text string `json:"text"`
-	}
-	if err := parseArgs(req, &a); err != nil {
-		return nil, err
-	}
-	c, text, err := b.replyTarget(a.JID, a.Text, req.Hide)
-	if err != nil {
-		return nil, err
-	}
-	b.emit(map[string]any{"t": "draft", "jid": c.JID, "text": text})
-	return map[string]any{"status": "Draft placed in the Keely composer for " + c.Name + ". Nothing was sent: the user reviews and sends it."}, nil
-}
-
-// agentSchedule queues a message the app sends at its time. It shows in the scheduled list,
-// where the user can edit or cancel it.
-func (b *Bridge) agentSchedule(req agentReq) (any, error) {
-	var a struct {
-		JID  string `json:"jid"`
-		Text string `json:"text"`
-		At   string `json:"at"`
-	}
-	if err := parseArgs(req, &a); err != nil {
-		return nil, err
-	}
-	c, text, err := b.replyTarget(a.JID, a.Text, req.Hide)
-	if err != nil {
-		return nil, err
-	}
-	at, err := time.Parse(time.RFC3339, a.At)
-	if err != nil {
-		return nil, errors.New("at must be an RFC 3339 time with an offset, such as 2026-12-16T08:00:00+07:00")
-	}
-	if !at.After(time.Now()) {
-		return nil, errors.New("at must be in the future")
-	}
-	var tags []member
-	tagNote := ""
-	if jid, err := types.ParseJID(c.JID); err == nil && jid.Server == types.GroupServer && tagStartRe.MatchString(text) {
-		ctx, cancel := context.WithTimeout(b.ctx, 20*time.Second) // well inside the socket's minute
-		members, err := b.groupMembers(ctx, jid)
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("nothing was scheduled: the group's members, needed for the @ tags, could not be loaded: %w", err)
-		}
-		text, tags = findTags(text, members)
-		names := make([]string, len(tags))
-		for i, t := range tags {
-			names[i] = t.Name
-		}
-		tagNote = " No @ in the text matches a member's name, so nobody is tagged."
-		if len(names) > 0 {
-			tagNote = " Tagged: " + strings.Join(names, ", ") + "."
-		}
-	}
-	raw := make([]byte, 8)
-	_, _ = rand.Read(raw)
-	m := Scheduled{ID: hex.EncodeToString(raw), JID: c.JID, Text: text, Mentions: tags, At: at.Unix()}
-	if err := b.store.AddScheduled(b.ctx, m); err != nil {
-		return nil, err
-	}
-	b.emitScheduled()
-	b.wakeSchedule()
-	return map[string]any{"id": m.ID, "status": "Scheduled for " + c.Name + " at " + stamp(m.At) +
-		"." + tagNote + " Keely sends it then if it is open and online. The user can edit or cancel it in the app."}, nil
 }
 
 // describe renders a message's content as text, naming what isn't text.
@@ -698,19 +659,19 @@ func describe(kind, text, caption string) string {
 	switch kind {
 	case "":
 		return text
-	case kindImage:
+	case core.KindImage:
 		return join("[photo]", text)
-	case kindVideo:
+	case core.KindVideo:
 		return join("[video]", text)
-	case kindSticker:
+	case core.KindSticker:
 		return "[sticker]"
-	case kindRevoked:
+	case core.KindRevoked:
 		return "[deleted]"
-	case kindDocument:
+	case core.KindDocument:
 		return join("[document: "+text+"]", caption)
-	case kindCall:
+	case core.KindCall:
 		return join("[call]", text)
-	case kindAudio:
+	case core.KindAudio:
 		return text
 	default:
 		return join("["+kind+"]", text)
@@ -736,32 +697,74 @@ type found struct {
 	chat string
 }
 
-// Search finds messages whose text or caption contains q, newest first, in one chat or all.
-func (s *Store) Search(ctx context.Context, q, chat string, limit int) ([]found, error) {
-	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	query := `SELECT chat, ` + msgCols + ` FROM messages
-		WHERE (text LIKE ? ESCAPE '\' OR caption LIKE ? ESCAPE '\') AND kind != ?`
-	args := []any{like, like, kindRevoked}
-	if chat != "" {
-		query += ` AND chat = ?`
-		args = append(args, chat)
+// searchKinds are the kinds a search can ask for; text is a message without media.
+var searchKinds = []string{"text", core.KindImage, core.KindVideo, core.KindDocument, core.KindAudio, core.KindSticker, core.KindCall}
+
+// searchFilter says which messages Search returns. Empty fields don't filter.
+type searchFilter struct {
+	query, chat, kind string
+	after, before     int64 // Unix seconds, both exclusive
+	fromMe            bool
+	// Someone else: a JID, or part of a name; fromChats are their 1:1 chats.
+	from      string
+	fromChats []string
+}
+
+// Search finds messages, newest first, in the chats `visible` lets through.
+func (s *Store) Search(ctx context.Context, f searchFilter, limit int, visible func(chat string) bool) ([]found, error) {
+	like := func(q string) string {
+		return "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
 	}
-	query += ` ORDER BY ts DESC LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	query := `SELECT chat, ` + msgCols + ` FROM messages WHERE kind != ?`
+	args := []any{core.KindRevoked}
+	and := func(cond string, v ...any) {
+		query += ` AND ` + cond
+		args = append(args, v...)
+	}
+	if f.query != "" {
+		and(`(text LIKE ? ESCAPE '\' OR caption LIKE ? ESCAPE '\')`, like(f.query), like(f.query))
+	}
+	if f.chat != "" {
+		and(`chat = ?`, f.chat)
+	}
+	if f.kind == "text" {
+		and(`kind = ''`)
+	} else if f.kind != "" {
+		and(`kind = ?`, f.kind)
+	}
+	if f.after != 0 {
+		and(`ts > ?`, f.after)
+	}
+	if f.before != 0 {
+		and(`ts < ?`, f.before)
+	}
+	if f.fromMe {
+		and(`from_me = 1`)
+	}
+	if f.from != "" {
+		chats, _ := json.Marshal(append([]string{}, f.fromChats...))
+		who, v := `sender = ?`, f.from
+		if !strings.Contains(f.from, "@") {
+			who, v = `sender_name LIKE ? ESCAPE '\'`, like(f.from)
+		}
+		and(`from_me = 0 AND (`+who+` OR (sender = '' AND chat IN (SELECT value FROM json_each(?))))`, v, string(chats))
+	}
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY ts DESC, rowid DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []found
-	for rows.Next() {
+	for len(out) < limit && rows.Next() {
 		var f found
 		var err error
 		f.Msg, err = scanMsg(rowScan(func(dest ...any) error { return rows.Scan(append([]any{&f.chat}, dest...)...) }))
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, f)
+		if visible(f.chat) {
+			out = append(out, f)
+		}
 	}
 	return out, rows.Err()
 }

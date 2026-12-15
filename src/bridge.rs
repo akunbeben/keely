@@ -88,7 +88,7 @@ pub struct Msg {
 }
 
 /// A group member, for tagging.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Member {
     pub jid: String,
     pub name: String,
@@ -110,6 +110,30 @@ pub struct Scheduled {
     pub files: Vec<String>,
     pub at: i64,
     pub state: String,
+}
+
+/// What an agent asks of a chat's composer. `op` is "read", "add" or "replace"; a replace names
+/// the `rev` of the composer it read, so it never overwrites what the user typed since.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DraftReq {
+    pub id: String,
+    pub op: String,
+    pub jid: String,
+    pub text: String,
+    pub reply: String,
+    pub files: Vec<String>,
+    pub rev: String,
+}
+
+/// The composer after a draft event, or the `error` that left it as it was.
+#[derive(Debug, Default, Serialize)]
+pub struct DraftAnswer {
+    pub text: String,
+    pub reply: String,
+    pub files: Vec<String>,
+    pub rev: String,
+    pub error: String,
 }
 
 impl Msg {
@@ -174,8 +198,8 @@ pub enum Event {
     Deleted { jid: String, id: String },
     Members { jid: String, members: Vec<Member> },
     Scheduled { items: Vec<Scheduled> },
-    /// A reply an AI agent wrote, for the user to review and send.
-    Draft { jid: String, text: String },
+    /// An AI agent reads or writes a chat's composer. `Command::DraftDone` answers it by `id`.
+    Draft(DraftReq),
     Error { text: String },
 }
 
@@ -201,6 +225,8 @@ pub enum Command {
     ScheduleSend { id: String },
     /// `on`: keep its files, which went back into the draft.
     ScheduleCancel { id: String, on: bool },
+    /// Answers draft event `id`.
+    DraftDone { id: String, draft: DraftAnswer },
     Pin { jid: String, on: bool },
     Archive { jid: String, on: bool },
     /// `on`: mark read, else unread.

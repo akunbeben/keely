@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"keely/bridge/core"
 )
 
 func testStore(t *testing.T) *Store {
@@ -20,42 +24,56 @@ func testStore(t *testing.T) *Store {
 	return st
 }
 
-func TestScheduledClaimIsOnce(t *testing.T) {
+// Only one of two changes made from the same version is stored: the rest of the rules are the core's.
+func TestScheduledSavesOneChangePerVersion(t *testing.T) {
 	ctx, st := context.Background(), testStore(t)
-	if err := st.AddScheduled(ctx, Scheduled{ID: "s1", JID: "628@s.whatsapp.net", Text: "halo", At: 100}); err != nil {
+	m := Scheduled{ID: "s1", JID: "628@s.whatsapp.net", Text: "halo", At: 100, State: core.SchedWaiting}
+	if err := st.AddScheduled(ctx, m); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := st.ClaimScheduled(ctx, "s1"); !ok {
-		t.Fatal("first claim lost")
+	claimed, _ := m.Tick(time.Unix(100, 0), true)
+	saved, ok, err := st.SaveScheduled(ctx, claimed)
+	if err != nil || !ok || saved.Rev != 1 {
+		t.Fatalf("claim: %+v %v %v", saved, ok, err)
 	}
-	if ok, _ := st.ClaimScheduled(ctx, "s1"); ok {
-		t.Fatal("second claim won: the message would go twice")
+	if _, ok, _ := st.SaveScheduled(ctx, claimed); ok {
+		t.Fatal("a second claim won: the message would go twice")
 	}
-	if ok, _ := st.DeleteScheduled(ctx, "s1", false); ok {
-		t.Fatal("a sending message was cancelled")
+	edited := m
+	edited.Text = "baru"
+	if _, ok, _ := st.SaveScheduled(ctx, edited); ok {
+		t.Fatal("an edit of the old version was stored over the claim")
 	}
-	if ok, _ := st.SendScheduledNow(ctx, "s1", 200); ok {
-		t.Fatal("a sending message was made due again")
+	if ok, _ := st.DeleteScheduled(ctx, m); ok {
+		t.Fatal("a sending message was deleted")
 	}
-	if ok, _ := st.UpdateScheduled(ctx, Scheduled{ID: "s1", Text: "baru", At: 300}); ok {
-		t.Fatal("a sending message was edited")
+	got, _ := st.GetScheduled(ctx, "s1")
+	if got.Text != "halo" || got.State != core.SchedSending {
+		t.Fatalf("after: %+v", got)
+	}
+	if ok, _ := st.DeleteScheduled(ctx, saved); !ok {
+		t.Fatal("the current version can't be deleted")
 	}
 }
 
-func TestScheduledEditOnlyBeforeAnyPartWent(t *testing.T) {
+// A change that loses the race is decided again from the version that won.
+func TestChangeScheduledDecidesAgain(t *testing.T) {
 	ctx, st := context.Background(), testStore(t)
-	_ = st.AddScheduled(ctx, Scheduled{ID: "s1", JID: "628@s.whatsapp.net", Text: "halo", Files: []string{"/a", "/b"}, At: 100})
-	if ok, _ := st.UpdateScheduled(ctx, Scheduled{ID: "s1", Text: "halo lagi", Files: []string{"/c"}, At: 200}); !ok {
-		t.Fatal("a waiting message can't be edited")
+	b := &Bridge{ctx: ctx, store: st, log: stderrLog{module: "test"}}
+	_ = st.AddScheduled(ctx, Scheduled{ID: "s1", JID: "628@s.whatsapp.net", Text: "halo", At: 100, State: core.SchedWaiting})
+	tries := 0
+	_, err := b.changeScheduled("s1", func(m Scheduled) (Scheduled, error) {
+		if tries++; tries == 1 { // the scheduler claims it between the read and the save
+			claimed, _ := m.Tick(time.Unix(100, 0), true)
+			_, _, _ = st.SaveScheduled(ctx, claimed)
+		}
+		return m.Rewrite(Scheduled{Text: "baru", At: 300})
+	})
+	if !errors.Is(err, core.ErrSending) || tries != 2 {
+		t.Fatalf("%v after %d tries", err, tries)
 	}
-	got, _ := st.GetScheduled(ctx, "s1")
-	if got.Text != "halo lagi" || len(got.Files) != 1 || got.At != 200 {
-		t.Fatalf("after edit: %+v", got)
-	}
-	_ = st.SetSchedPart(ctx, "s1", 1, "")
-	_ = st.SetScheduledState(ctx, "s1", schedFailed)
-	if ok, _ := st.UpdateScheduled(ctx, Scheduled{ID: "s1", Text: "x", At: 300}); ok {
-		t.Fatal("a message with a part sent was edited")
+	if _, err := b.changeScheduled("nope", nil); !errors.Is(err, errSchedGone) {
+		t.Fatalf("unknown id: %v", err)
 	}
 }
 
@@ -76,6 +94,7 @@ func TestKeepFilesCopiesAndPrunes(t *testing.T) {
 	}
 	// An edit keeps the first copy and drops the second.
 	second, err := b.keepFiles("s1", []string{first[0]})
+	b.pruneFiles(Scheduled{ID: "s1", Files: second})
 	if err != nil || len(second) != 1 || second[0] != first[0] {
 		t.Fatalf("edit: %v %v", second, err)
 	}
@@ -84,37 +103,17 @@ func TestKeepFilesCopiesAndPrunes(t *testing.T) {
 	}
 }
 
-func TestScheduledMissedAfterGrace(t *testing.T) {
-	ctx, st := context.Background(), testStore(t)
-	_ = st.AddScheduled(ctx, Scheduled{ID: "old", JID: "628@s.whatsapp.net", Text: "pagi", At: 100})
-	_ = st.AddScheduled(ctx, Scheduled{ID: "new", JID: "628@s.whatsapp.net", Text: "sore", At: 500})
-	if n, _ := st.MissOverdue(ctx, 300); n != 1 {
-		t.Fatalf("missed %d, want 1", n)
-	}
-	items, _ := st.ListScheduled(ctx, "")
-	if items[0].State != schedMissed || items[1].State != schedWaiting {
-		t.Fatalf("states %s %s", items[0].State, items[1].State)
-	}
-	if ok, _ := st.SendScheduledNow(ctx, "old", 600); !ok {
-		t.Fatal("a missed message can't be sent now")
-	}
-}
-
 func TestRecoverScheduledChecksTheMessage(t *testing.T) {
 	ctx, st := context.Background(), testStore(t)
 	b := &Bridge{ctx: ctx, store: st, log: stderrLog{module: "test"}, schedDir: t.TempDir()}
 	chat := "628@s.whatsapp.net"
 	for _, id := range []string{"sent", "lost"} {
-		_ = st.AddScheduled(ctx, Scheduled{ID: id, JID: chat, Text: id, At: 100})
-		_, _ = st.ClaimScheduled(ctx, id)
-		_ = st.SetSchedPart(ctx, id, 0, "m-"+id)
+		_ = st.AddScheduled(ctx, Scheduled{ID: id, JID: chat, Text: id, At: 100, State: core.SchedSending, MsgID: "m-" + id})
 	}
 	// Two files, the first sent, the second never started: it resumes from the second.
-	_ = st.AddScheduled(ctx, Scheduled{ID: "half", JID: chat, Files: []string{"/a", "/b"}, At: 100})
-	_, _ = st.ClaimScheduled(ctx, "half")
-	_ = st.SetSchedPart(ctx, "half", 1, "")
-	_, _ = st.Insert(ctx, chat, Msg{ID: "m-sent", FromMe: true, TS: 100, Text: "sent", Status: statusSent})
-	_, _ = st.Insert(ctx, chat, Msg{ID: "m-lost", FromMe: true, TS: 100, Text: "lost", Status: statusPending})
+	_ = st.AddScheduled(ctx, Scheduled{ID: "half", JID: chat, Files: []string{"/a", "/b"}, At: 100, State: core.SchedSending, Part: 1})
+	_, _ = st.Insert(ctx, chat, Msg{ID: "m-sent", FromMe: true, TS: 100, Text: "sent", Status: core.StatusSent})
+	_, _ = st.Insert(ctx, chat, Msg{ID: "m-lost", FromMe: true, TS: 100, Text: "lost", Status: core.StatusPending})
 	b.recoverScheduled()
 	items, _ := st.ListScheduled(ctx, "")
 	if len(items) != 2 {
@@ -122,8 +121,8 @@ func TestRecoverScheduledChecksTheMessage(t *testing.T) {
 	}
 	for _, m := range items {
 		switch {
-		case m.ID == "lost" && m.State == schedUnknown && m.part == 0:
-		case m.ID == "half" && m.State == schedFailed && m.part == 1:
+		case m.ID == "lost" && m.State == core.SchedUnknown && m.Part == 0:
+		case m.ID == "half" && m.State == core.SchedFailed && m.Part == 1:
 		default:
 			t.Fatalf("after recovery: %+v", m)
 		}

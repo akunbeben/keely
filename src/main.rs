@@ -18,6 +18,7 @@ mod notify;
 mod overview;
 mod qr;
 mod scenes;
+mod composer;
 mod schedule;
 mod theme;
 mod ui;
@@ -113,7 +114,8 @@ pub struct State {
     /// renewed: a lost "paused" must not leave it on.
     pub typing: HashMap<String, (String, Instant)>,
     pub draft: TextEdit,
-    drafts: HashMap<String, String>,
+    /// Unsent messages of the chats that aren't open.
+    drafts: HashMap<String, composer::Composer>,
     pub dialog: Option<Dialog>,
     /// Files waiting to be sent with the draft as caption.
     pub attachments: Vec<std::path::PathBuf>,
@@ -271,26 +273,20 @@ impl State {
     pub fn open_chat(&mut self, jid: String, name: String, insert: bool, tx: &mut Tx) {
         if !self.is_open(&jid) {
             self.close_schedule();
+            let left = self.take_composer();
             if let Some(prev) = &self.open {
-                self.drafts.insert(prev.jid.clone(), std::mem::take(&mut self.draft.text));
+                self.keep_draft(prev.jid.clone(), left);
             }
             let draft = self.drafts.remove(&jid).unwrap_or_default();
-            let end = draft.len();
-            self.draft.replace_text(draft);
-            self.draft.set_caret(end);
+            self.restore_composer(draft);
             if let Some(prev) = &self.open {
                 self.msg_cache.put(prev.jid.clone(), std::mem::take(&mut self.messages));
             }
             self.messages = self.msg_cache.take(&jid).unwrap_or_default();
             self.msg_range = 0..0;
             self.msel = None;
-            self.reply = None;
-            if self.editing.take().is_some() {
-                self.draft.clear();
-            }
             self.viewer = None;
             self.send(Command::Open { jid: jid.clone() });
-            self.tagged.clear();
             if jid.ends_with("@g.us") {
                 self.send(Command::Members { jid: jid.clone() });
             }
@@ -301,6 +297,8 @@ impl State {
             notify::clear(&jid);
             self.open = Some(Open { jid, name });
             self.sync_images();
+            // Without this the rows grow in from nothing, and a long message takes seconds.
+            tx.settle();
             tx.scroll_to_bottom_instant("messages");
         }
         if let Some(p) = self.visible().iter().position(|&i| self.is_open(&self.chats[i].jid)) {
@@ -317,15 +315,12 @@ impl State {
     pub fn close_chat(&mut self, tx: &mut Tx) {
         self.close_schedule();
         let Some(prev) = self.open.take() else { return };
-        self.drafts.insert(prev.jid.clone(), std::mem::take(&mut self.draft.text));
-        self.draft.clear();
+        let left = self.take_composer();
+        self.keep_draft(prev.jid.clone(), left);
         self.msg_cache.put(prev.jid, std::mem::take(&mut self.messages));
         self.msg_range = 0..0;
         self.msel = None;
-        self.reply = None;
-        self.editing = None;
         self.viewer = None;
-        self.tagged.clear();
         self.send(Command::Open { jid: String::new() });
         tx.set_title("Keely");
         self.normal(Pane::List, tx);
@@ -769,34 +764,13 @@ impl State {
         self.msg_cache.clear();
         self.imgs.clear();
         self.viewer = None;
+        self.take_composer();
         self.drafts.clear();
-        self.draft.clear();
         self.scheduled.clear();
         self.scheduling = false;
         self.sched_edit = None;
         self.conn = Conn::Connecting;
         tx.set_title("Keely");
-    }
-
-    /// An agent's draft lands in the chat's composer, below any text already there.
-    fn put_draft(&mut self, jid: String, text: String, tx: &mut Tx) {
-        let join = |cur: &str| if cur.trim().is_empty() { text.clone() } else { format!("{}\n\n{text}", cur.trim_end()) };
-        if !self.is_open(&jid) {
-            let name = self.chats.iter().find(|c| c.jid == jid).map(|c| format::name(&c.name, self.sensor)).unwrap_or_default();
-            let draft = join(self.drafts.get(&jid).map_or("", String::as_str));
-            self.drafts.insert(jid, draft);
-            self.notify(format!("New draft for {name}"), tx);
-            return;
-        }
-        // The composer holds a message being edited: the draft would mix into it.
-        if self.editing.is_some() || self.sched_edit.is_some() {
-            self.notify("AI draft not added. Finish editing first", tx);
-            return;
-        }
-        let draft = join(&self.draft.text);
-        let end = draft.len();
-        self.draft.replace_text(draft);
-        self.draft.set_caret(end);
     }
 
     pub fn notify(&mut self, text: impl Into<String>, tx: &mut Tx) {
@@ -869,6 +843,7 @@ impl State {
                         self.msel = self.messages.len().checked_sub(1);
                     }
                     self.sync_images();
+                    tx.settle();
                     tx.scroll_to_bottom_instant("messages");
                 }
             }
@@ -938,7 +913,7 @@ impl State {
                 }
             }
             Event::Scheduled { items } => self.set_scheduled(items, tx),
-            Event::Draft { jid, text } => self.put_draft(jid, text, tx),
+            Event::Draft(req) => self.agent_draft(req, tx),
             Event::Error { text } => {
                 self.checking = false;
                 self.notify(text, tx);
@@ -1008,6 +983,85 @@ mod tests {
     fn no_tags_keeps_text() {
         let (text, tags) = find_tags("harga @50rb", vec![member("1@lid", "Ana")]);
         assert_eq!((text.as_str(), tags.len()), ("harga @50rb", 0));
+    }
+
+    fn long(id: &str) -> Msg {
+        Msg { id: id.into(), ts: 1_765_850_000, text: "- satu baris dari brief yang panjang\n\n".repeat(120), ..Default::default() }
+    }
+
+    /// Opens chat `jid` with a message far taller than the window, as its history arrives.
+    fn open_long(rt: &mut rune::Runtime<State>, jid: &str) {
+        rt.update(|s, tx| s.open_chat(jid.into(), "Budi".into(), true, tx));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.apply(Event::History { jid: jid.into(), messages: vec![long(jid)] }, tx));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// The top and bottom edges of message `id`, in the window's points.
+    fn edges(rt: &rune::Runtime<State>, id: &str) -> (f32, f32) {
+        let key = format!("row/{id}");
+        let e = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str())).expect("the row is built");
+        (e.rect[1], e.rect[1] + e.rect[3])
+    }
+
+    fn app() -> rune::Runtime<State> {
+        let state = State { conn: Conn::Ready, linked: true, ..State::default() };
+        rune::Runtime::new(state, ui::view, (1080.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[test]
+    fn each_chat_keeps_its_own_unsent_message() {
+        let mut rt = app();
+        rt.update(|s, tx| {
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
+            s.draft.replace_text("buat budi");
+            s.attachments = vec!["/etc/hosts".into()];
+            s.reply = Some("m1".into());
+            s.open_chat("2@s.whatsapp.net".into(), "Ana".into(), true, tx);
+            assert!(s.draft.text.is_empty() && s.attachments.is_empty() && s.reply.is_none(), "a file followed to another chat");
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
+            assert_eq!((s.draft.text.as_str(), s.attachments.len(), s.reply.as_deref()), ("buat budi", 1, Some("m1")));
+        });
+    }
+
+    #[test]
+    fn an_edit_outlives_its_cancelled_schedule() {
+        let mut rt = app();
+        rt.update(|s, tx| {
+            s.scheduled = vec![Scheduled { id: "s1".into(), jid: "1@s.whatsapp.net".into(), text: "pagi".into(), state: "waiting".into(), ..Default::default() }];
+            s.sched_edit("s1", tx);
+            s.draft.replace_text("pagi bu, revisi panjang");
+            s.apply(Event::Scheduled { items: Vec::new() }, tx);
+            assert_eq!(s.draft.text, "pagi bu, revisi panjang");
+            assert!(s.sched_edit.is_none() && !s.scheduling, "Enter would save to a message that is gone");
+        });
+    }
+
+    #[test]
+    fn a_long_message_opens_at_its_end() {
+        let mut rt = app();
+        rt.frame(1.0 / 60.0);
+        for jid in ["1@s.whatsapp.net", "2@s.whatsapp.net", "1@s.whatsapp.net"] {
+            open_long(&mut rt, jid);
+            let opened = edges(&rt, jid).1;
+            for _ in 0..600 {
+                rt.frame(1.0 / 60.0);
+            }
+            let rest = edges(&rt, jid).1;
+            assert!((opened - rest).abs() < 1.0 && rest < 720.0, "{jid} opened with its end at {opened}, then moved to {rest}");
+        }
+        // A long message that arrives while the chat is open glides in, not for seconds.
+        rt.update(|s, tx| s.apply(Event::Msg { jid: "1@s.whatsapp.net".into(), msg: long("new"), new: true }, tx));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let soon = edges(&rt, "new").0;
+        for _ in 0..600 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!((soon - edges(&rt, "new").0).abs() < 50.0, "a new long message was still growing after two seconds");
     }
 }
 

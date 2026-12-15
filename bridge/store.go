@@ -6,83 +6,17 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"keely/bridge/core"
 )
 
-// Message status. Incoming messages use statusUnread or statusRead.
-const (
-	statusFailed    = -1
-	statusPending   = 0
-	statusUnread    = 0
-	statusSent      = 1
-	statusDelivered = 2
-	statusRead      = 3
+// The core's values, which the bridge stores and shows as they are.
+type (
+	Msg       = core.Msg
+	Chat      = core.Chat
+	Scheduled = core.Scheduled
+	member    = core.Member
 )
-
-// Message kinds. Plain text has none.
-const (
-	kindImage    = "image"
-	kindSticker  = "sticker"
-	kindRevoked  = "revoked"
-	kindVideo    = "video"
-	kindDocument = "document"
-	kindAudio    = "audio" // a voice message or audio file; its Text is "[Voice message]"
-)
-
-type Msg struct {
-	ID     string `json:"id"`
-	FromMe bool   `json:"from_me"`
-	TS     int64  `json:"ts"`
-	Text   string `json:"text"`
-	Status int    `json:"status"`
-	Kind   string `json:"kind,omitempty"`
-	W      int    `json:"w,omitempty"`
-	H      int    `json:"h,omitempty"`
-	File   string `json:"file,omitempty"`  // the downloaded media
-	Thumb  string `json:"thumb,omitempty"` // a small preview, until File arrives
-	Edited bool   `json:"edited,omitempty"`
-	// A document's caption; its Text is the file name.
-	Caption string `json:"caption,omitempty"`
-	// File size in bytes, for videos and documents.
-	Size int64 `json:"size,omitempty"`
-	// The message this one replies to.
-	QuoteID     string `json:"quote_id,omitempty"`
-	QuoteText   string `json:"quote_text,omitempty"`
-	QuoteFromMe bool   `json:"quote_from_me,omitempty"`
-	Forwarded   bool   `json:"forwarded,omitempty"`
-	QuoteName   string `json:"quote_name,omitempty"`
-	// Who sent an incoming group message.
-	Sender     string `json:"sender,omitempty"`
-	SenderName string `json:"sender_name,omitempty"`
-	// Names tagged in the text, each shown there as "@Name".
-	Mentions []string `json:"mentions,omitempty"`
-	// The JIDs tagged, as WhatsApp sent them: a phone number or a LID.
-	MentionJIDs []string `json:"-"`
-
-	media     []byte // the serialized media message, to download it later
-	thumbData []byte // the preview WhatsApp embeds in the message
-}
-
-type Chat struct {
-	JID        string `json:"jid"`
-	Name       string `json:"name"`
-	LastTS     int64  `json:"last_ts"`
-	LastText   string `json:"last_text"`
-	LastKind   string `json:"last_kind"`
-	LastFromMe bool   `json:"last_from_me"`
-	LastStatus int    `json:"last_status"`
-	LastSender string `json:"last_sender"`
-	Unread     int    `json:"unread"`
-	Pinned     bool   `json:"pinned"`
-	Archived   bool   `json:"archived"`
-	// Marked unread by hand, with no unread message.
-	MarkedUnread bool `json:"marked_unread"`
-	// Someone wrote last and seems to wait for an answer (see needsReply).
-	NeedsReply bool `json:"needs_reply,omitempty"`
-	// The profile or group picture on disk, if any.
-	Avatar   string `json:"avatar,omitempty"`
-	avatarID string
-	avatarAt int64 // when the picture was last checked
-}
 
 // Store keeps 1:1 chats and their messages. WhatsApp itself keeps no history for a linked device.
 type Store struct{ db *sql.DB }
@@ -144,6 +78,10 @@ var migrations = []string{
 	`ALTER TABLE scheduled ADD COLUMN files TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE scheduled ADD COLUMN part INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE messages ADD COLUMN mention_jids TEXT NOT NULL DEFAULT ''`,
+	// Counts a scheduled message's edits, so an agent never changes a version it hasn't seen.
+	`ALTER TABLE scheduled ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`,
+	// When an agent started the chat: it shows in the list before its first message.
+	`ALTER TABLE chats ADD COLUMN started INTEGER NOT NULL DEFAULT 0`,
 }
 
 func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
@@ -173,7 +111,7 @@ func (s *Store) audioKind(ctx context.Context) error {
 	if s.Meta(ctx, "audio_kind") != "" {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET kind = ? WHERE kind = '' AND text = '[Voice message]'`, kindAudio); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET kind = ? WHERE kind = '' AND text = '[Voice message]'`, core.KindAudio); err != nil {
 		return err
 	}
 	return s.SetMeta(ctx, "audio_kind", "1")
@@ -333,7 +271,7 @@ func (s *Store) Insert(ctx context.Context, chat string, m Msg) (bool, error) {
 		`INSERT OR IGNORE INTO messages (chat, id, from_me, ts, text, status, kind, media, w, h, thumb, file,
 			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size, mention_jids)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.media, m.W, m.H, m.Thumb, m.File,
+		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.Media, m.W, m.H, m.Thumb, m.File,
 		m.QuoteID, m.QuoteText, m.QuoteFromMe, m.Forwarded, m.QuoteName, m.Sender, m.SenderName, strings.Join(m.Mentions, "\n"), m.Caption, m.Size,
 		strings.Join(m.MentionJIDs, "\n"))
 	if err != nil {
@@ -366,7 +304,7 @@ func (s *Store) Edit(ctx context.Context, chat, id, text string) (*Msg, error) {
 // Revoke empties a message deleted for everyone.
 func (s *Store) Revoke(ctx context.Context, chat, id string) (*Msg, error) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET text = '', kind = ?, media = NULL, file = '', thumb = ''
-		WHERE chat = ? AND id = ?`, kindRevoked, chat, id); err != nil {
+		WHERE chat = ? AND id = ?`, core.KindRevoked, chat, id); err != nil {
 		return nil, err
 	}
 	return s.Get(ctx, chat, id)
@@ -385,6 +323,25 @@ func (s *Store) SetFile(ctx context.Context, chat, id, file string) (*Msg, error
 	return s.Get(ctx, chat, id)
 }
 
+// GetWithMedia is Get with the media's details too.
+func (s *Store) GetWithMedia(ctx context.Context, chat, id string) (*Msg, error) {
+	m, err := s.Get(ctx, chat, id)
+	if err == nil && m != nil {
+		_, m.Media, err = s.Media(ctx, chat, id)
+	}
+	return m, err
+}
+
+// SetIncomingStatus marks messages from others as read or unread.
+func (s *Store) SetIncomingStatus(ctx context.Context, chat string, ids []string, status int) error {
+	for _, id := range ids {
+		if _, err := s.db.ExecContext(ctx, `UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 0`, status, chat, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Media returns a media message's kind, serialized proto and mimetype-free details.
 func (s *Store) Media(ctx context.Context, chat, id string) (kind string, media []byte, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT kind, media FROM messages WHERE chat = ? AND id = ?`, chat, id).Scan(&kind, &media)
@@ -394,7 +351,7 @@ func (s *Store) Media(ctx context.Context, chat, id string) (kind string, media 
 // SetStatus raises an outgoing message's status. Receipts can arrive out of order, so it never lowers it.
 func (s *Store) SetStatus(ctx context.Context, chat, id string, status int) (*Msg, error) {
 	q := `UPDATE messages SET status = MAX(status, ?) WHERE chat = ? AND id = ? AND status >= 0`
-	if status == statusFailed {
+	if status == core.StatusFailed {
 		q = `UPDATE messages SET status = ? WHERE chat = ? AND id = ?`
 	}
 	if _, err := s.db.ExecContext(ctx, q, status, chat, id); err != nil {
@@ -493,7 +450,7 @@ func (s *Store) Key(ctx context.Context, chat, id string) (k msgKey, ok bool, er
 
 // Unread lists the incoming messages not yet read in a chat, by sender ("" in a 1:1 chat).
 func (s *Store) Unread(ctx context.Context, chat string) (map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sender FROM messages WHERE chat = ? AND from_me = 0 AND status = ?`, chat, statusUnread)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, sender FROM messages WHERE chat = ? AND from_me = 0 AND status = ?`, chat, core.StatusUnread)
 	if err != nil {
 		return nil, err
 	}
@@ -519,10 +476,16 @@ func (s *Store) SetChatName(ctx context.Context, chat, name string) error {
 }
 
 func (s *Store) MarkRead(ctx context.Context, chat string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE messages SET status = ? WHERE chat = ? AND from_me = 0 AND status = ?`, statusRead, chat, statusUnread)
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET status = ? WHERE chat = ? AND from_me = 0 AND status = ?`, core.StatusRead, chat, core.StatusUnread)
 	if err == nil {
 		_, err = s.db.ExecContext(ctx, `UPDATE chats SET marked_unread = 0 WHERE jid = ?`, chat)
 	}
+	return err
+}
+
+// StartChat lists a chat that has no messages yet.
+func (s *Store) StartChat(ctx context.Context, chat string, at int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO chats (jid, started) VALUES (?, ?) ON CONFLICT (jid) DO UPDATE SET started = excluded.started`, chat, at)
 	return err
 }
 
@@ -547,7 +510,9 @@ func (s *Store) DeleteUpTo(ctx context.Context, chat string, ts int64) ([]string
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM messages WHERE chat = ? AND ts <= ?`, chat, ts)
+	if _, err = s.db.ExecContext(ctx, `DELETE FROM messages WHERE chat = ? AND ts <= ?`, chat, ts); err == nil {
+		_, err = s.db.ExecContext(ctx, `UPDATE chats SET started = 0 WHERE jid = ?`, chat)
+	}
 	return files, err
 }
 
@@ -591,13 +556,6 @@ func (s *Store) Last(ctx context.Context, chat string) (*Msg, error) {
 	return &m, err
 }
 
-// MediaRow returns what forwarding a message needs: its kind, media proto, size, text and file.
-func (s *Store) MediaRow(ctx context.Context, chat, id string) (m Msg, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT kind, media, w, h, text, file, thumb FROM messages WHERE chat = ? AND id = ?`, chat, id).
-		Scan(&m.Kind, &m.media, &m.W, &m.H, &m.Text, &m.File, &m.Thumb)
-	return
-}
-
 // SetAvatar records a chat's picture check: the file and picture ID ("" for none).
 func (s *Store) SetAvatar(ctx context.Context, chat, file, id string, at int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE chats SET avatar = ?, avatar_id = ?, avatar_at = ? WHERE jid = ?`, file, id, at, chat)
@@ -627,15 +585,15 @@ func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 	// partial unread index, so the list costs about one index probe per chat, not a scan of
 	// every message. The literal status 0 lets SQLite match the partial index.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.jid, c.name, COALESCE(l.ts, 0), COALESCE(l.text, ''), COALESCE(l.kind, ''),
+		SELECT c.jid, c.name, COALESCE(l.ts, c.started), COALESCE(l.text, ''), COALESCE(l.kind, ''),
 			COALESCE(l.from_me, 0), COALESCE(l.status, 0), COALESCE(l.sender_name, ''),
 			(SELECT COUNT(*) FROM messages u WHERE u.chat = c.jid AND u.from_me = 0 AND u.status = 0),
 			c.pinned > 0, c.archived > 0, c.marked_unread > 0, c.avatar, c.avatar_id, c.avatar_at
 		FROM chats c
 		LEFT JOIN messages l ON l.rowid = (SELECT rowid FROM messages WHERE chat = c.jid ORDER BY ts DESC, rowid DESC LIMIT 1)
 		-- A group shows even before its first message here, as WhatsApp lists every group you're in.
-		WHERE l.rowid IS NOT NULL OR c.jid LIKE '%@g.us'
-		ORDER BY c.pinned DESC, COALESCE(l.ts, 0) DESC, c.name`)
+		WHERE l.rowid IS NOT NULL OR c.started > 0 OR c.jid LIKE '%@g.us'
+		ORDER BY c.pinned DESC, COALESCE(l.ts, c.started) DESC, c.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -644,7 +602,7 @@ func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 	for rows.Next() {
 		var c Chat
 		if err := rows.Scan(&c.JID, &c.Name, &c.LastTS, &c.LastText, &c.LastKind, &c.LastFromMe, &c.LastStatus, &c.LastSender, &c.Unread,
-			&c.Pinned, &c.Archived, &c.MarkedUnread, &c.Avatar, &c.avatarID, &c.avatarAt); err != nil {
+			&c.Pinned, &c.Archived, &c.MarkedUnread, &c.Avatar, &c.AvatarID, &c.AvatarAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -657,5 +615,18 @@ func (s *Store) Clear(ctx context.Context) error {
 	// The arrival counter keeps counting, so a cursor from before never skips the messages that follow.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM messages; DELETE FROM chats; DELETE FROM meta WHERE k != 'arrivals';
 		DELETE FROM scheduled; DELETE FROM arrivals;`)
+	return err
+}
+
+// PutCall saves a call, or updates it when a later record for the same call says more.
+func (s *Store) PutCall(ctx context.Context, chat string, m Msg) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages (chat, id, from_me, ts, text, status, kind, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (chat, id) DO UPDATE SET ts = excluded.ts, text = excluded.text, caption = excluded.caption`,
+		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.Caption)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO chats (jid) VALUES (?)`, chat)
 	return err
 }

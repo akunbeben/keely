@@ -8,6 +8,8 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 // mediaPath names a media file for a message. IDs come from the network, so only safe
@@ -28,25 +30,25 @@ func (b *Bridge) mediaPath(chat, id, ext string) string {
 // saveThumb writes the preview a photo carries, so the bubble shows something before the
 // download finishes.
 func (b *Bridge) saveThumb(chat string, m *Msg) {
-	if len(m.thumbData) == 0 {
+	if len(m.Preview) == 0 {
 		return
 	}
 	ext := ".thumb.jpg"
-	if len(m.thumbData) > 0 && m.thumbData[0] == 0x89 {
+	if len(m.Preview) > 0 && m.Preview[0] == 0x89 {
 		ext = ".thumb.png"
 	}
-	if m.Kind == kindSticker {
+	if m.Kind == core.KindSticker {
 		ext = ".thumb.png"
 	}
 	path := b.mediaPath(chat, m.ID, ext)
-	if err := os.WriteFile(path, m.thumbData, 0o600); err != nil {
+	if err := os.WriteFile(path, m.Preview, 0o600); err != nil {
 		b.log.Warnf("thumb: %v", err)
 		return
 	}
 	m.Thumb = path
 }
 
-// fetch downloads a message's photo or sticker once, in the background, and sends the
+// fetch downloads a message's media once, in the background, and sends the
 // updated message when the file is there.
 func (b *Bridge) fetch(chat, id string) {
 	key := chat + "/" + id
@@ -77,7 +79,7 @@ func (b *Bridge) fetch(chat, id string) {
 		var dm whatsmeow.DownloadableMessage
 		ext := ".jpg"
 		switch kind {
-		case kindImage:
+		case core.KindImage:
 			var im waE2E.ImageMessage
 			if proto.Unmarshal(blob, &im) != nil {
 				return
@@ -86,27 +88,41 @@ func (b *Bridge) fetch(chat, id string) {
 				ext = ".png"
 			}
 			dm = &im
-		case kindSticker:
+		case core.KindSticker:
 			var sm waE2E.StickerMessage
 			if proto.Unmarshal(blob, &sm) != nil {
 				return
 			}
 			ext = ".webp"
 			dm = &sm
-		case kindVideo:
+		case core.KindVideo:
 			var vm waE2E.VideoMessage
 			if proto.Unmarshal(blob, &vm) != nil {
 				return
 			}
 			ext = ".mp4"
 			dm = &vm
-		case kindDocument:
+		case core.KindDocument:
 			var d waE2E.DocumentMessage
 			if proto.Unmarshal(blob, &d) != nil {
 				return
 			}
 			ext = filepath.Ext(d.GetFileName())
 			dm = &d
+		case core.KindAudio:
+			var am waE2E.AudioMessage
+			if proto.Unmarshal(blob, &am) != nil {
+				return
+			}
+			switch mime := am.GetMimetype(); {
+			case strings.Contains(mime, "mpeg"):
+				ext = ".mp3"
+			case strings.Contains(mime, "mp4"), strings.Contains(mime, "aac"):
+				ext = ".m4a"
+			default:
+				ext = ".ogg"
+			}
+			dm = &am
 		default:
 			return
 		}

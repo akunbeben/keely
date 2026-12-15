@@ -20,7 +20,7 @@ var avatarHTTP = &http.Client{Timeout: 20 * time.Second}
 func (b *Bridge) queueAvatars(chats []Chat) {
 	stale := time.Now().Add(-avatarFresh).Unix()
 	for _, c := range chats {
-		if c.avatarAt < stale {
+		if c.AvatarAt < stale {
 			b.queueAvatar(c.JID)
 		}
 	}

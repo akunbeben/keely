@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"encoding/json"
@@ -9,7 +9,7 @@ import (
 
 // The English example shows the defaults as they are.
 func TestEnglishExampleIsTheDefaults(t *testing.T) {
-	raw, err := os.ReadFile("../examples/reply-rules.en.json")
+	raw, err := os.ReadFile("../../examples/reply-rules.en.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,9 +17,9 @@ func TestEnglishExampleIsTheDefaults(t *testing.T) {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		t.Fatal(err)
 	}
-	want := defaultReplyRules
+	want := DefaultReplyRules
 	want.Names = []string{"sam", "sammy"}
 	if !reflect.DeepEqual(r, want) {
-		t.Fatalf("examples/reply-rules.en.json differs from defaultReplyRules:\n%+v\n%+v", r, want)
+		t.Fatalf("examples/reply-rules.en.json differs from DefaultReplyRules:\n%+v\n%+v", r, want)
 	}
 }

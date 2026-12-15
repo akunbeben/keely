@@ -26,7 +26,7 @@ If [wacli](https://wacli.sh) archives the same account (`~/.wacli`, or `KEELY_WA
 
 ## AI agents
 
-`keely-bridge mcp` is an MCP server. Agents such as Claude Code can use it to read chats, search them, draft replies and schedule messages. Drafts go to the chat's composer. Nothing is sent until you send it.
+`keely-bridge mcp` is an MCP server. Agents such as Claude Code can use it to read chats, search them, draft replies, and schedule messages, change them or cancel them. Drafts go to the chat's composer. A draft is sent only when you send it. A scheduled message goes out at its time.
 
 ```sh
 claude mcp add keely -- "$HOME/Applications/Keely.app/Contents/MacOS/keely-bridge" mcp
@@ -34,9 +34,11 @@ claude mcp add keely -- "$HOME/Applications/Keely.app/Contents/MacOS/keely-bridg
 
 On Linux the binary is `~/.local/share/keely/keely-bridge`. Add `-hide "Ibu,628123456789@s.whatsapp.net"` to keep chats away from the agent, by name or jid.
 
-Add `-read-only` for automations that must only read. Keely then refuses drafting and scheduling.
+Add `-read-only` for automations that must only read. Keely then refuses every tool that changes something.
 
-Reading works while the app is closed. Drafting and scheduling need the app open.
+Add `-organize` to let the agent mark chats read or unread, archive and pin them. These changes reach your phone too, so they are off by default.
+
+Reading chats and the scheduled list works while the app is closed. Everything else needs the app open.
 
 The [keely skill](skills/keely/SKILL.md) teaches an agent how to use these tools well. To install it:
 

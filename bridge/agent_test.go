@@ -19,7 +19,10 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 const (
@@ -49,10 +52,10 @@ func agentBridge(t *testing.T) (*Bridge, *bytes.Buffer) {
 			t.Fatal(err)
 		}
 	}
-	ins(budi, Msg{ID: "b1", FromMe: true, TS: now - 300, Text: "is the server up yet", Status: statusRead})
-	ins(budi, Msg{ID: "b2", TS: now - 200, Text: "100% beres? cek invoice_2 ya", Status: statusUnread})
-	ins(ibu, Msg{ID: "i1", TS: now - 100, Text: "invoice rahasia keluarga", Status: statusUnread})
-	ins(group, Msg{ID: "g1", TS: now - 50, Kind: kindImage, Text: "invoice bulan ini", Sender: "62813@s.whatsapp.net", SenderName: "Sari", Status: statusRead})
+	ins(budi, Msg{ID: "b1", FromMe: true, TS: now - 300, Text: "is the server up yet", Status: core.StatusRead})
+	ins(budi, Msg{ID: "b2", TS: now - 200, Text: "100% beres? cek invoice_2 ya", Status: core.StatusUnread})
+	ins(ibu, Msg{ID: "i1", TS: now - 100, Text: "invoice rahasia keluarga", Status: core.StatusUnread})
+	ins(group, Msg{ID: "g1", TS: now - 50, Kind: core.KindImage, Text: "invoice bulan ini", Sender: "62813@s.whatsapp.net", SenderName: "Sari", Status: core.StatusRead})
 	out := &bytes.Buffer{}
 	return &Bridge{ctx: ctx, log: stderrLog{module: "test"}, store: st, out: bufio.NewWriter(out),
 		schedWake: make(chan struct{}, 1), contactsStale: true}, out
@@ -128,15 +131,15 @@ func TestAgentMessageFields(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "q3.pdf")
 	_ = os.WriteFile(file, []byte("%PDF"), 0o600)
 	doc, _ := proto.Marshal(&waE2E.DocumentMessage{Mimetype: proto.String("application/pdf"), FileName: proto.String("q3.pdf")})
-	_, _ = b.store.Insert(b.ctx, group, Msg{ID: "g2", TS: time.Now().Unix(), Kind: kindDocument, Text: "q3.pdf", Caption: "cek ya",
-		File: file, media: doc, Sender: "62814@s.whatsapp.net", SenderName: "Andi", QuoteID: "g1", QuoteText: "invoice bulan ini"})
+	_, _ = b.store.Insert(b.ctx, group, Msg{ID: "g2", TS: time.Now().Unix(), Kind: core.KindDocument, Text: "q3.pdf", Caption: "cek ya",
+		File: file, Media: doc, Sender: "62814@s.whatsapp.net", SenderName: "Andi", QuoteID: "g1", QuoteText: "invoice bulan ini"})
 	var got struct {
 		Messages []agentMsg `json:"messages"`
 	}
 	res, _ := call(t, b, "read_messages", map[string]any{"jid": group})
 	_ = json.Unmarshal(res, &got)
 	want := agentMsg{ID: "g2", From: "Andi", SenderJID: "62814@s.whatsapp.net", SenderName: "Andi", Text: "[document: q3.pdf] cek ya",
-		Kind: kindDocument, Mime: "application/pdf", Caption: "cek ya", Filename: "q3.pdf", File: file, QuoteID: "g1", QuoteText: "invoice bulan ini"}
+		Kind: core.KindDocument, Mime: "application/pdf", Caption: "cek ya", Filename: "q3.pdf", File: file, QuoteID: "g1", QuoteText: "invoice bulan ini"}
 	if len(got.Messages) != 2 {
 		t.Fatalf("messages: %s", res)
 	}
@@ -145,7 +148,7 @@ func TestAgentMessageFields(t *testing.T) {
 	if !reflect.DeepEqual(g, want) {
 		t.Fatalf("got  %+v\nwant %+v", g, want)
 	}
-	if g := got.Messages[0]; g.Kind != kindImage || g.Caption != "invoice bulan ini" || g.File != "" {
+	if g := got.Messages[0]; g.Kind != core.KindImage || g.Caption != "invoice bulan ini" || g.File != "" {
 		t.Fatalf("photo without a file: %+v", g)
 	}
 	// In a 1:1 chat the other person is the sender. from_me is always present.
@@ -161,7 +164,7 @@ func TestAgentReadMessagesPages(t *testing.T) {
 	base := time.Now().Unix() - 10000
 	for i := range 5 {
 		// Two messages share each second, so pages must break ties by arrival.
-		_, _ = b.store.Insert(b.ctx, ibu, Msg{ID: fmt.Sprintf("p%d", i), TS: base + int64(i/2), Text: "x", Status: statusRead})
+		_, _ = b.store.Insert(b.ctx, ibu, Msg{ID: fmt.Sprintf("p%d", i), TS: base + int64(i/2), Text: "x", Status: core.StatusRead})
 	}
 	type page struct {
 		Messages []agentMsg `json:"messages"`
@@ -238,7 +241,7 @@ func TestAgentReadNew(t *testing.T) {
 	ins(budi, Msg{ID: "n2", TS: old + 1, Text: "dari aku", FromMe: true})
 	ins(ibu, Msg{ID: "n3", TS: old + 2, Text: "rahasia"})
 	ins(group, Msg{ID: "n4", TS: old + 3, Text: "rapat", Sender: "62813@s.whatsapp.net", SenderName: "Sari"})
-	_ = b.store.PutCall(b.ctx, budi, Msg{ID: "n5", TS: old + 4, Kind: kindCall, Text: "Missed voice call"})
+	_ = b.store.PutCall(b.ctx, budi, Msg{ID: "n5", TS: old + 4, Kind: core.KindCall, Text: "Missed voice call"})
 
 	if ids, f := read(map[string]any{"after_cursor": start.Next}, "Ibu"); ids != "n1 n4 n5" || f.HasMore || f.Messages[1].Chat != "Tim Ops" || f.Messages[1].JID != group {
 		t.Fatalf("feed: %q %+v", ids, f)
@@ -315,9 +318,11 @@ func TestAgentWhoamiAndMentions(t *testing.T) {
 		t.Fatal("whoami took an unknown argument")
 	}
 	// A tag by LID counts as a mention of the user; a tag of someone else doesn't.
-	m := Msg{ID: "g3", TS: time.Now().Unix(), Text: "@777 cek", Sender: "62813@s.whatsapp.net"}
-	b.applyContext(&m, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("@777 cek"),
-		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"777@lid"}}}})
+	in := incoming(&events.Message{
+		Info: types.MessageInfo{ID: "g3", MessageSource: types.MessageSource{Chat: types.NewJID("1203", types.GroupServer), Sender: types.NewJID("62813", types.DefaultUserServer), IsGroup: true}, Timestamp: time.Now()},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("@777 cek"),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"777@lid"}}}}}, false)
+	m := core.Receive(in, b.facts(in.Refs()...), "").Msg
 	// Stored and read back, as read_messages and read_new do.
 	_, _ = b.store.Insert(b.ctx, group, m)
 	stored, _ := b.store.Get(b.ctx, group, "g3")
@@ -350,7 +355,7 @@ func TestAgentAudio(t *testing.T) {
 		t.Fatalf("messages: %s", res)
 	}
 	old, voice := got.Messages[0], got.Messages[1]
-	if old.Kind != kindAudio || old.Text != "[Voice message]" || voice.Kind != kindAudio || voice.Mime != "audio/ogg; codecs=opus" || voice.Text != "[Voice message]" {
+	if old.Kind != core.KindAudio || old.Text != "[Voice message]" || voice.Kind != core.KindAudio || voice.Mime != "audio/ogg; codecs=opus" || voice.Text != "[Voice message]" {
 		t.Fatalf("audio: %s", res)
 	}
 }
@@ -379,25 +384,6 @@ func TestAgentSearch(t *testing.T) {
 	}
 }
 
-func TestAgentDraft(t *testing.T) {
-	b, out := agentBridge(t)
-	if _, err := call(t, b, "draft_reply", map[string]any{"jid": budi, "text": "  siap mas  "}); err != nil {
-		t.Fatal(err)
-	}
-	var ev map[string]string
-	_ = json.Unmarshal(out.Bytes(), &ev)
-	if ev["t"] != "draft" || ev["jid"] != budi || ev["text"] != "siap mas" {
-		t.Fatalf("event: %s", out)
-	}
-	if _, err := call(t, b, "draft_reply", map[string]any{"jid": ibu, "text": "x"}, "Ibu"); err == nil {
-		t.Fatal("drafted into a hidden chat")
-	}
-	b.offline = true
-	if _, err := call(t, b, "draft_reply", map[string]any{"jid": budi, "text": "x"}); err != errAppClosed {
-		t.Fatalf("offline draft: %v", err)
-	}
-}
-
 func TestAgentSchedule(t *testing.T) {
 	b, _ := agentBridge(t)
 	at := time.Now().Add(time.Hour).Truncate(time.Second)
@@ -405,7 +391,7 @@ func TestAgentSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, _ := b.store.ListScheduled(b.ctx, "")
-	if len(items) != 1 || items[0].JID != budi || items[0].At != at.Unix() || items[0].State != schedWaiting {
+	if len(items) != 1 || items[0].JID != budi || items[0].At != at.Unix() || items[0].State != core.SchedWaiting {
 		t.Fatalf("scheduled: %+v", items)
 	}
 	for _, bad := range []string{time.Now().Add(-time.Minute).Format(time.RFC3339), "tomorrow at 8"} {
@@ -440,7 +426,7 @@ func TestAgentScheduleTags(t *testing.T) {
 	items, _ := b.store.ListScheduled(b.ctx, "")
 	for _, m := range items {
 		if strings.HasPrefix(m.Text, "pagi") {
-			wire, jids, _ := tagWire(m.Text, m.Mentions)
+			wire, jids, _ := core.TagWire(m.Text, m.Mentions)
 			if wire != "pagi @2 dan @3" || !reflect.DeepEqual(jids, []string{"2@lid", "3@lid"}) {
 				t.Fatalf("wire %q %v", wire, jids)
 			}
@@ -486,7 +472,7 @@ func TestAgentSocket(t *testing.T) {
 	if _, _, err := callAgentSocket(dir, true, agentReq{Tool: "list_chats"}); err != nil {
 		t.Fatalf("read-only read: %v", err)
 	}
-	for _, tool := range []string{"draft_reply", "schedule_message"} {
+	for _, tool := range []string{"draft_reply", "schedule_message", "update_scheduled", "cancel_scheduled", "download_media", "start_chat", "organize_chat"} {
 		args, _ := json.Marshal(map[string]any{"jid": budi, "text": "x", "at": time.Now().Add(time.Hour).Format(time.RFC3339)})
 		if _, _, err := callAgentSocket(dir, true, agentReq{Tool: tool, Args: args}); err == nil || !strings.Contains(err.Error(), "read-only") {
 			t.Fatalf("read-only %s: %v", tool, err)
@@ -543,7 +529,7 @@ func TestMCPServer(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(lines[1]), &list)
-	if len(list.Result.Tools) != 7 {
+	if len(list.Result.Tools) != 14 {
 		t.Fatalf("tools: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], `"isError":false`) || got.Tool != "list_chats" || string(got.Args) != `{"filter":"unread"}` || got.Hide[0] != "Ibu" {
@@ -570,7 +556,7 @@ func TestMCPServer(t *testing.T) {
 			t.Fatalf("read-only server lists %s", tool.Name)
 		}
 	}
-	if len(list.Result.Tools) != 5 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
+	if len(list.Result.Tools) != 8 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
 		t.Fatalf("read-only: %s / %s, forwarded %+v", lines[0], lines[1], got)
 	}
 }
@@ -592,7 +578,7 @@ func TestAgentOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = st.SetChatName(ctx, budi, "Budi")
-	_, _ = st.Insert(ctx, budi, Msg{ID: "b1", TS: time.Now().Unix(), Text: "halo", Status: statusUnread})
+	_, _ = st.Insert(ctx, budi, Msg{ID: "b1", TS: time.Now().Unix(), Text: "halo", Status: core.StatusUnread})
 	read := func(when string) *Bridge {
 		b, closeAll, err := openOffline(dir)
 		if err != nil {

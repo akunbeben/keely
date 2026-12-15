@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"keely/bridge/core"
 )
 
 // A history sync can bring hundreds of chats and many thousands of messages; the chat list is
@@ -69,8 +71,8 @@ func TestEnglishLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := []Msg{
-		{ID: "c1", Kind: kindCall, Text: "Panggilan video tak terjawab"},
-		{ID: "c2", Kind: kindCall, Text: "Panggilan suara", Caption: "Tidak dijawab"},
+		{ID: "c1", Kind: core.KindCall, Text: "Panggilan video tak terjawab"},
+		{ID: "c2", Kind: core.KindCall, Text: "Panggilan suara", Caption: "Tidak dijawab"},
 		{ID: "v", Text: "[Pesan suara]"},
 		{ID: "k", Text: "[Kontak] Sari"},
 		{ID: "q", Text: "ok", QuoteText: "Foto · invoice"},

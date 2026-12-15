@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	waLog "go.mau.fi/whatsmeow/util/log"
+
+	"keely/bridge/core"
 )
 
 // Imports a real wacli archive when WACLI_TEST_DB names one, twice, to check the counts and
@@ -59,11 +61,11 @@ func TestImportWacliArchive(t *testing.T) {
 }
 
 func TestOthersSent(t *testing.T) {
-	own := map[string]bool{"628111111111": true, "11111111111111": true}
+	own := core.Account{Phone: "628111111111", LID: "11111111111111"}
 	group := "120363000000000001@g.us"
 	for _, c := range []struct {
 		chat, sender string
-		own          map[string]bool
+		own          core.Account
 		want         bool
 	}{
 		{group, "628222222222@s.whatsapp.net", own, true},
@@ -74,7 +76,7 @@ func TestOthersSent(t *testing.T) {
 		{group, group, own, false},
 		{group, "", own, false},
 		{"628222222222@s.whatsapp.net", "628222222222@s.whatsapp.net", own, false},
-		{group, "628222222222@s.whatsapp.net", nil, false},
+		{group, "628222222222@s.whatsapp.net", core.Account{}, false},
 	} {
 		if got := othersSent(c.chat, c.sender, c.own); got != c.want {
 			t.Errorf("othersSent(%q, %q) = %v, want %v", c.chat, c.sender, got, c.want)

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -8,12 +10,12 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 // appStateVersion marks a full app state sync done after chat actions were first handled, so
@@ -34,63 +36,31 @@ func (b *Bridge) resyncAppState(cli *whatsmeow.Client) {
 	b.markDirty()
 }
 
-func rangeTS(r *waSyncAction.SyncActionMessageRange) int64 { return r.GetLastMessageTimestamp() }
-
-// onChatAction applies a chat change made on another device.
-func (b *Bridge) onChatAction(evt any) {
-	var jid types.JID
-	switch e := evt.(type) {
-	case *events.DeleteChat:
-		jid = e.JID
-	case *events.ClearChat:
-		jid = e.JID
-	case *events.Pin:
-		jid = e.JID
-	case *events.Archive:
-		jid = e.JID
-	case *events.MarkChatAsRead:
-		jid = e.JID
-	case *events.DeleteForMe:
-		jid = e.ChatJID
+// applyChatAct changes a chat here: an action done on another device, or one just synced to them.
+func (b *Bridge) applyChatAct(chat string, a core.ChatAct) {
+	out := a.Outcome()
+	for _, f := range out.Flags {
+		_ = b.store.SetFlag(b.ctx, chat, f.Name, f.Value)
 	}
-	chat, ok := b.chatOf(types.MessageSource{Chat: jid})
-	if !ok {
-		return
+	if out.Read {
+		_ = b.store.MarkRead(b.ctx, chat)
 	}
-	switch e := evt.(type) {
-	case *events.DeleteChat:
-		b.removeUpTo(chat, rangeTS(e.Action.GetMessageRange()))
-	case *events.ClearChat:
-		b.removeUpTo(chat, rangeTS(e.Action.GetMessageRange()))
-	case *events.Pin:
-		v := int64(0)
-		if e.Action.GetPinned() {
-			v = e.Timestamp.Unix()
-		}
-		_ = b.store.SetFlag(b.ctx, chat, "pinned", v)
-	case *events.Archive:
-		_ = b.store.SetFlag(b.ctx, chat, "archived", boolInt(e.Action.GetArchived()))
-	case *events.MarkChatAsRead:
-		if e.Action.GetRead() {
-			_ = b.store.MarkRead(b.ctx, chat)
-		} else {
-			_ = b.store.SetFlag(b.ctx, chat, "marked_unread", 1)
-		}
-	case *events.DeleteForMe:
-		files, err := b.store.DeleteMsg(b.ctx, chat, e.MessageID)
-		if err == nil {
-			b.removeFiles(files)
-			b.emit(map[string]any{"t": "deleted", "jid": chat, "id": e.MessageID})
-		}
+	if out.Delete {
+		b.removeUpTo(chat, a.TS)
 	}
 	b.markDirty()
 }
 
-func boolInt(v bool) int64 {
-	if v {
-		return 1
+// dropMsg removes one message, for this account only.
+func (b *Bridge) dropMsg(chat, id string) {
+	files, err := b.store.DeleteMsg(b.ctx, chat, id)
+	if err != nil {
+		b.log.Errorf("delete message: %v", err)
+		return
 	}
-	return 0
+	b.removeFiles(files)
+	b.emit(map[string]any{"t": "deleted", "jid": chat, "id": id})
+	b.markDirty()
 }
 
 // removeFiles deletes media files this app downloaded. Files elsewhere (wacli's archive) stay.
@@ -118,76 +88,25 @@ func (b *Bridge) removeUpTo(chat string, ts int64) {
 	}
 }
 
-// lastKey names a chat's newest message for patches that say up to where they apply.
-func (b *Bridge) lastKey(cli *whatsmeow.Client, chat types.JID) (time.Time, *waCommon.MessageKey) {
-	m, err := b.store.Last(b.ctx, chat.String())
-	if err != nil || m == nil {
-		return time.Time{}, nil
-	}
-	key := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(m.FromMe), ID: proto.String(m.ID)}
-	if !m.FromMe {
-		key.Participant = proto.String(chat.String())
-	}
-	return time.Unix(m.TS, 0), key
-}
-
-// chatAction runs a chat menu action here and syncs it to the account's other devices.
-func (b *Bridge) chatAction(c command) {
+// chatAction runs a chat menu action and syncs it to the account's other devices. Its error is a
+// sentence for the user.
+func (b *Bridge) chatAction(ctx context.Context, chat string, a core.ChatAct) error {
 	cli := b.client()
-	jid, err := types.ParseJID(c.JID)
+	jid, err := types.ParseJID(chat)
 	if cli == nil || err != nil || !cli.IsLoggedIn() {
-		b.fail("Not connected.")
-		return
+		return errors.New("Not connected.")
 	}
-	ts, key := b.lastKey(cli, jid)
-	var patch appstate.PatchInfo
-	switch c.C {
-	case "pin":
-		patch = appstate.BuildPin(jid, c.On)
-	case "archive":
-		patch = appstate.BuildArchive(jid, c.On, ts, key)
-	case "mark":
-		patch = appstate.BuildMarkChatAsRead(jid, c.On, ts, key)
-	case "delete_chat":
-		patch = appstate.BuildDeleteChat(jid, ts, key, true)
-	case "clear_chat":
-		patch = appstate.PatchInfo{Type: appstate.WAPatchRegularHigh, Mutations: []appstate.MutationInfo{{
-			Index:   []string{appstate.IndexClearChat, jid.String(), "1", "0"},
-			Version: 6,
-			Value: &waSyncAction.SyncActionValue{ClearChatAction: &waSyncAction.ClearChatAction{
-				MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: proto.Int64(ts.Unix())},
-			}},
-		}}}
+	if a.Do == core.PinChat {
+		a.TS = time.Now().Unix()
 	}
-	if err := cli.SendAppState(b.ctx, patch); err != nil {
-		b.log.Warnf("%s: %v", c.C, err)
-		b.fail("Couldn't save the change to WhatsApp.")
-		return
+	last, _ := b.store.Last(b.ctx, chat)
+	if err := cli.SendAppState(ctx, chatPatch(jid, a, last)); err != nil {
+		b.log.Warnf("%s: %v", a.Do, err)
+		return errors.New("Couldn't save the change to WhatsApp.")
 	}
 	// Apply here at once; the server doesn't echo a patch back to the device that sent it.
-	chat := jid.String()
-	switch c.C {
-	case "pin":
-		v := int64(0)
-		if c.On {
-			v = time.Now().Unix()
-		}
-		_ = b.store.SetFlag(b.ctx, chat, "pinned", v)
-	case "archive":
-		_ = b.store.SetFlag(b.ctx, chat, "archived", boolInt(c.On))
-		if c.On {
-			_ = b.store.SetFlag(b.ctx, chat, "pinned", 0)
-		}
-	case "mark":
-		if c.On {
-			_ = b.store.MarkRead(b.ctx, chat)
-		} else {
-			_ = b.store.SetFlag(b.ctx, chat, "marked_unread", 1)
-		}
-	case "delete_chat", "clear_chat":
-		b.removeUpTo(chat, 0)
-	}
-	b.markDirty()
+	b.applyChatAct(chat, a)
+	return nil
 }
 
 // deleteMsg deletes a message for this account only, or for everyone when it's the user's own.
@@ -235,10 +154,7 @@ func (b *Bridge) deleteMsg(c command) {
 		b.fail("Couldn't delete the message.")
 		return
 	}
-	files, _ := b.store.DeleteMsg(b.ctx, c.JID, c.ID)
-	b.removeFiles(files)
-	b.emit(map[string]any{"t": "deleted", "jid": c.JID, "id": c.ID})
-	b.markDirty()
+	b.dropMsg(c.JID, c.ID)
 }
 
 // edit changes the text of one of the user's own messages.
@@ -254,10 +170,10 @@ func (b *Bridge) edit(c command) {
 		return
 	}
 	var content *waE2E.Message
-	if m.Kind == kindImage {
+	if m.Kind == core.KindImage {
 		kind, blob, err := b.store.Media(b.ctx, c.JID, c.ID)
 		var im waE2E.ImageMessage
-		if err != nil || kind != kindImage || proto.Unmarshal(blob, &im) != nil {
+		if err != nil || kind != core.KindImage || proto.Unmarshal(blob, &im) != nil {
 			return
 		}
 		im.Caption = &text
@@ -276,35 +192,6 @@ func (b *Bridge) edit(c command) {
 	b.markDirty()
 }
 
-// quoteOf builds the reply context for message `id` in `chat`.
-func (b *Bridge) quoteOf(cli *whatsmeow.Client, chat types.JID, id string) (*waE2E.ContextInfo, *Msg) {
-	q, err := b.store.MediaRow(b.ctx, chat.String(), id)
-	if err != nil {
-		return nil, nil
-	}
-	orig, err := b.store.Get(b.ctx, chat.String(), id)
-	if err != nil || orig == nil {
-		return nil, nil
-	}
-	sender := chat
-	if orig.FromMe && cli.Store.ID != nil {
-		sender = cli.Store.ID.ToNonAD()
-	} else if orig.Sender != "" {
-		if s, err := types.ParseJID(orig.Sender); err == nil {
-			sender = s
-		}
-	}
-	quoted := &waE2E.Message{Conversation: proto.String(q.Text)}
-	if q.Kind == kindImage {
-		var im waE2E.ImageMessage
-		if proto.Unmarshal(q.media, &im) == nil {
-			quoted = &waE2E.Message{ImageMessage: &im}
-		}
-	}
-	ci := &waE2E.ContextInfo{StanzaID: proto.String(id), Participant: proto.String(sender.String()), QuotedMessage: quoted}
-	return ci, orig
-}
-
 // forward sends a copy of message `id` from chat `from` to chat `to`.
 func (b *Bridge) forward(c command) {
 	cli := b.client()
@@ -313,69 +200,20 @@ func (b *Bridge) forward(c command) {
 		b.fail("Not connected.")
 		return
 	}
-	src, err := b.store.MediaRow(b.ctx, c.From, c.ID)
+	src, err := b.store.GetWithMedia(b.ctx, c.From, c.ID)
+	if err != nil || src == nil {
+		return
+	}
+	msg, err := forwardProto(*src)
 	if err != nil {
 		return
 	}
-	ci := &waE2E.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(1)}
-	var msg *waE2E.Message
-	switch src.Kind {
-	case kindImage:
-		var im waE2E.ImageMessage
-		if proto.Unmarshal(src.media, &im) != nil {
-			return
-		}
-		im.ContextInfo = ci
-		msg = &waE2E.Message{ImageMessage: &im}
-	case kindSticker:
-		var sm waE2E.StickerMessage
-		if proto.Unmarshal(src.media, &sm) != nil {
-			return
-		}
-		sm.ContextInfo = ci
-		msg = &waE2E.Message{StickerMessage: &sm}
-	case kindVideo:
-		var vm waE2E.VideoMessage
-		if proto.Unmarshal(src.media, &vm) != nil {
-			return
-		}
-		vm.ContextInfo = ci
-		msg = &waE2E.Message{VideoMessage: &vm}
-	case kindDocument:
-		var dm waE2E.DocumentMessage
-		if proto.Unmarshal(src.media, &dm) != nil {
-			return
-		}
-		dm.ContextInfo = ci
-		msg = &waE2E.Message{DocumentMessage: &dm}
-	case kindAudio:
-		// Voice messages from older versions kept no media to forward.
-		var am waE2E.AudioMessage
-		if len(src.media) == 0 || proto.Unmarshal(src.media, &am) != nil {
-			return
-		}
-		am.ContextInfo = ci
-		msg = &waE2E.Message{AudioMessage: &am}
-	case "":
-		if src.Text == "" {
-			return
-		}
-		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(src.Text), ContextInfo: ci}}
-	default:
-		return
-	}
-	m := Msg{ID: cli.GenerateMessageID(), FromMe: true, TS: time.Now().Unix(), Text: src.Text, Status: statusPending,
-		Kind: src.Kind, W: src.W, H: src.H, File: src.File, Thumb: src.Thumb, Forwarded: true, media: src.media}
-	b.sendBuilt(to, &m, msg)
-}
-
-// sendBuilt stores an outgoing message, shows it, and sends it in the background.
-func (b *Bridge) sendBuilt(to types.JID, m *Msg, msg *waE2E.Message) {
-	if err := b.showOutgoing(to.String(), m); err != nil {
+	m := core.Forward(*src, cli.GenerateMessageID(), time.Now().Unix())
+	if err := b.showOutgoing(c.JID, &m); err != nil {
 		b.fail(err.Error())
 		return
 	}
-	go b.deliver(b.client(), to, m.ID, msg)
+	go b.deliver(cli, to, m.ID, msg)
 }
 
 // showOutgoing stores an outgoing message as pending and shows it.
@@ -391,85 +229,15 @@ func (b *Bridge) showOutgoing(chat string, m *Msg) error {
 // deliver sends a stored message and records how it went.
 func (b *Bridge) deliver(cli *whatsmeow.Client, to types.JID, id string, msg *waE2E.Message) error {
 	chat := to.String()
-	status := statusSent
+	status := core.StatusSent
 	_, err := cli.SendMessage(b.ctx, to, msg, whatsmeow.SendRequestExtra{ID: id})
 	if err != nil {
 		b.log.Warnf("send: %v", err)
-		status = statusFailed
+		status = core.StatusFailed
 	}
 	if got, err := b.store.SetStatus(b.ctx, chat, id, status); err == nil && got != nil {
 		b.emitMsg(chat, got)
 	}
 	b.markDirty() // the list's ticks follow the last message's status
 	return err
-}
-
-// contextOf returns the reply and forward details a received message carries.
-func contextOf(m *waE2E.Message) *waE2E.ContextInfo {
-	switch {
-	case m.GetExtendedTextMessage() != nil:
-		return m.GetExtendedTextMessage().GetContextInfo()
-	case m.GetImageMessage() != nil:
-		return m.GetImageMessage().GetContextInfo()
-	case m.GetStickerMessage() != nil:
-		return m.GetStickerMessage().GetContextInfo()
-	case m.GetVideoMessage() != nil:
-		return m.GetVideoMessage().GetContextInfo()
-	case m.GetDocumentMessage() != nil:
-		return m.GetDocumentMessage().GetContextInfo()
-	case m.GetAudioMessage() != nil:
-		return m.GetAudioMessage().GetContextInfo()
-	}
-	return nil
-}
-
-// applyContext fills a received message's quote and forward fields.
-func (b *Bridge) applyContext(m *Msg, raw *waE2E.Message) {
-	ci := contextOf(raw)
-	if ci == nil {
-		return
-	}
-	m.Forwarded = ci.GetIsForwarded()
-	if id := ci.GetStanzaID(); id != "" && ci.GetQuotedMessage() != nil {
-		q := contentOf(ci.GetQuotedMessage())
-		m.QuoteID = id
-		m.QuoteText = q.Text
-		switch {
-		case q.Kind == kindImage && q.Text == "":
-			m.QuoteText = "Photo"
-		case q.Kind == kindImage:
-			m.QuoteText = "Photo · " + q.Text
-		case q.Kind == kindSticker:
-			m.QuoteText = "Sticker"
-		case q.Kind == kindVideo:
-			m.QuoteText = strings.TrimSuffix("Video · "+q.Text, " · ")
-		case q.Kind == kindDocument:
-			m.QuoteText = "Document · " + q.Text
-		}
-		if cli := b.client(); cli != nil && cli.Store.ID != nil {
-			p, _ := types.ParseJID(ci.GetParticipant())
-			m.QuoteFromMe = p.User == cli.Store.ID.User || (!cli.Store.LID.IsEmpty() && p.User == cli.Store.LID.User)
-			if !m.QuoteFromMe && !p.IsEmpty() {
-				m.QuoteName = b.personName(b.phoneJID(p.ToNonAD(), types.EmptyJID), "")
-			}
-		}
-	}
-	// "@6281234" in the text becomes "@Name", as WhatsApp shows mentions.
-	for _, mj := range ci.GetMentionedJID() {
-		j, err := types.ParseJID(mj)
-		if err != nil {
-			continue
-		}
-		m.MentionJIDs = append(m.MentionJIDs, j.ToNonAD().String())
-		if !strings.Contains(m.Text, "@"+j.User) {
-			continue
-		}
-		name, ok := b.mentionName(j.User)
-		if !ok {
-			// A tag WhatsApp named for us: its number is the best we have.
-			name = strings.TrimLeft(b.personName(b.phoneJID(j.ToNonAD(), types.EmptyJID), ""), "@")
-		}
-		m.Text = strings.ReplaceAll(m.Text, "@"+j.User, "@"+name)
-		m.Mentions = append(m.Mentions, name)
-	}
 }

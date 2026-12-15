@@ -5,6 +5,7 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone
 use rune::{Color, El, Tx, col, el, row, text, text_input};
 
 use crate::bridge::{Command, Scheduled};
+use crate::composer::Composer;
 use crate::theme::{Pal, ty};
 use crate::{State, format, fmt};
 
@@ -140,10 +141,7 @@ impl Scheduled {
 /// A scheduled message open in the composer for editing, and the composer it replaced.
 pub struct SchedEdit {
     pub id: String,
-    draft: String,
-    attachments: Vec<std::path::PathBuf>,
-    reply: Option<String>,
-    tagged: Vec<crate::bridge::Member>,
+    before: Composer,
 }
 
 impl State {
@@ -177,18 +175,9 @@ impl State {
     /// the picker was open.
     pub fn close_schedule(&mut self) -> bool {
         if let Some(e) = self.sched_edit.take() {
-            self.restore_composer(e.draft, e.attachments, e.reply, e.tagged);
+            self.restore_composer(e.before);
         }
         std::mem::take(&mut self.scheduling)
-    }
-
-    fn restore_composer(&mut self, draft: String, attachments: Vec<std::path::PathBuf>, reply: Option<String>, tagged: Vec<crate::bridge::Member>) {
-        let end = draft.len();
-        self.draft.replace_text(draft);
-        self.draft.set_caret(end);
-        self.attachments = attachments;
-        self.reply = reply;
-        self.tagged = tagged;
     }
 
     /// Schedules the draft at the time picked, or saves the edit; Enter and the send button do
@@ -222,7 +211,7 @@ impl State {
         match self.sched_edit.take() {
             Some(e) => {
                 self.send(Command::ScheduleUpdate { id: e.id, jid, text, reply, mentions, files, at });
-                self.restore_composer(e.draft, e.attachments, e.reply, e.tagged);
+                self.restore_composer(e.before);
                 self.notify(format!("Schedule changed · {}", fmt::when(at)), tx);
             }
             None => {
@@ -283,15 +272,13 @@ impl State {
     /// Puts scheduled message `m` in the composer, keeping what was there to restore.
     fn load_edit(&mut self, m: Scheduled) {
         self.close_schedule();
-        self.editing = None;
-        self.sched_edit = Some(SchedEdit {
-            id: m.id.clone(),
-            draft: std::mem::take(&mut self.draft.text),
-            attachments: std::mem::take(&mut self.attachments),
-            reply: self.reply.take(),
-            tagged: std::mem::take(&mut self.tagged),
+        self.sched_edit = Some(SchedEdit { id: m.id.clone(), before: self.take_composer() });
+        self.restore_composer(Composer {
+            text: m.text,
+            files: m.files.iter().map(Into::into).collect(),
+            reply: Some(m.reply).filter(|r| !r.is_empty()),
+            tagged: m.mentions,
         });
-        self.restore_composer(m.text, m.files.iter().map(Into::into).collect(), Some(m.reply).filter(|r| !r.is_empty()), m.mentions);
         self.scheduling = true;
         let now = Local::now();
         let when = Local.timestamp_opt(m.at, 0).single().filter(|t| *t > now).map(|t| match (t.date_naive() - now.date_naive()).num_days() {
@@ -314,21 +301,27 @@ impl State {
     /// what was there before.
     pub fn sched_to_draft(&mut self, tx: &mut Tx) {
         let Some(e) = self.sched_edit.take() else { return };
-        self.scheduling = false;
         self.send(Command::ScheduleCancel { id: e.id, on: true });
-        let draft = match (e.draft.trim(), self.draft.text.trim()) {
+        self.keep_edit(e.before);
+        self.insert_composer(tx);
+        self.notify("Moved to draft", tx);
+    }
+
+    /// Leaves the edit in the composer as a plain draft, after what was there `before`.
+    fn keep_edit(&mut self, before: Composer) {
+        self.scheduling = false;
+        let cur = self.take_composer();
+        let text = match (before.text.trim(), cur.text.trim()) {
             ("", cur) => cur.to_owned(),
             (old, "") => old.to_owned(),
             (old, cur) => format!("{old}\n{cur}"),
         };
-        let mut files = e.attachments;
-        files.extend(std::mem::take(&mut self.attachments));
-        let reply = self.reply.take().or(e.reply);
-        let mut tagged = e.tagged;
-        tagged.append(&mut self.tagged);
-        self.restore_composer(draft, files, reply, tagged);
-        self.insert_composer(tx);
-        self.notify("Moved to draft", tx);
+        self.restore_composer(Composer {
+            text,
+            files: before.files.into_iter().chain(cur.files).collect(),
+            reply: cur.reply.or(before.reply),
+            tagged: before.tagged.into_iter().chain(cur.tagged).collect(),
+        });
     }
 
     /// Takes the bridge's list, and says when one needs a look or went out.
@@ -338,6 +331,13 @@ impl State {
         let sent = self.scheduled.iter().any(|o| o.state == "sending" && !items.iter().any(|n| n.id == o.id));
         self.scheduled = items;
         self.sched_cursor = self.sched_cursor.min(self.scheduled.len().saturating_sub(1));
+        // The message in the composer was sent, or an agent cancelled it: keep what the user wrote.
+        if let Some(e) = self.sched_edit.take_if(|e| !self.scheduled.iter().any(|m| m.id == e.id)) {
+            self.keep_edit(e.before);
+            self.attachments.retain(|f| f.exists());
+            self.notify(if sent { "Already sent. Edit kept as draft" } else { "Schedule cancelled. Kept as draft" }, tx);
+            return;
+        }
         if more {
             self.notify("A scheduled message was missed (Space T)", tx);
         } else if sent {

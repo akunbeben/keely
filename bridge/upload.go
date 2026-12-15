@@ -11,12 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
-	"google.golang.org/protobuf/proto"
+
+	"keely/bridge/core"
 )
 
 // WhatsApp's own limits: media up to 100 MB on most clients, documents up to 2 GB. Keep it to
@@ -59,88 +58,40 @@ func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, 
 	if err != nil {
 		return errors.New("Can't read the file.")
 	}
-	size := int64(len(data))
 	name := filepath.Base(path)
 	mt := mimeOf(name, data)
-	kind := kindDocument
+	kind := core.KindDocument
 	switch {
 	case mt == "image/jpeg" || mt == "image/png":
-		kind = kindImage
+		kind = core.KindImage
 	case strings.HasPrefix(mt, "video/mp4") || mt == "video/quicktime" || mt == "video/3gpp":
-		kind = kindVideo
+		kind = core.KindVideo
 	}
-	caption = strings.TrimSpace(caption)
-	wire, tagged, names := tagWire(caption, mentions)
 	// Keep a copy beside the downloaded media, so the bubble outlives the original file.
 	local := b.mediaPath(chat, id, filepath.Ext(name))
 	if err := os.WriteFile(local, data, 0o600); err != nil {
 		return errors.New("Couldn't save the file.")
 	}
-	m := Msg{ID: id, FromMe: true, TS: time.Now().Unix(), Text: caption, Status: statusPending, Kind: kind, File: local, Mentions: names}
-	if kind == kindDocument {
-		m.Text = name
-		m.Caption = caption
-	}
+	f := &core.File{Kind: kind, Name: name, Path: local, Size: int64(len(data))}
 	var thumb []byte
-	if kind == kindImage {
-		m.W, m.H, thumb = imageInfo(data)
+	if kind == core.KindImage {
+		f.W, f.H, thumb = imageInfo(data)
 	}
-	if kind != kindImage {
-		m.Size = size
-	}
+	out := b.compose(core.Draft{ID: id, Chat: chat, Text: caption, Tags: mentions, File: f}, reply)
 
 	// Show it at once as pending; the upload can take a while.
-	if err := b.showOutgoing(chat, &m); err != nil {
+	if err := b.showOutgoing(chat, &out.Msg); err != nil {
 		return err
 	}
-
-	appInfo := map[string]whatsmeow.MediaType{kindImage: whatsmeow.MediaImage, kindVideo: whatsmeow.MediaVideo, kindDocument: whatsmeow.MediaDocument}[kind]
-	up, err := cli.Upload(b.ctx, data, appInfo)
+	media := map[string]whatsmeow.MediaType{core.KindImage: whatsmeow.MediaImage, core.KindVideo: whatsmeow.MediaVideo, core.KindDocument: whatsmeow.MediaDocument}[kind]
+	up, err := cli.Upload(b.ctx, data, media)
 	if err != nil {
 		b.log.Warnf("upload: %v", err)
 		b.markFailed(chat, id)
 		return errors.New("Couldn't upload the file.")
 	}
-	var ci *waE2E.ContextInfo
-	if reply != "" {
-		ci, _ = b.quoteOf(cli, to, reply)
-	}
-	if len(tagged) > 0 {
-		if ci == nil {
-			ci = &waE2E.ContextInfo{}
-		}
-		ci.MentionedJID = tagged
-	}
-	var msg *waE2E.Message
-	switch kind {
-	case kindImage:
-		im := &waE2E.ImageMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
-			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
-			Width: proto.Uint32(uint32(m.W)), Height: proto.Uint32(uint32(m.H)), JPEGThumbnail: thumb, ContextInfo: ci}
-		if wire != "" {
-			im.Caption = &wire
-		}
-		msg = &waE2E.Message{ImageMessage: im}
-		m.media, _ = proto.Marshal(im)
-	case kindVideo:
-		vm := &waE2E.VideoMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
-			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength, ContextInfo: ci}
-		if wire != "" {
-			vm.Caption = &wire
-		}
-		msg = &waE2E.Message{VideoMessage: vm}
-		m.media, _ = proto.Marshal(vm)
-	default:
-		dm := &waE2E.DocumentMessage{URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey, Mimetype: &mt,
-			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
-			FileName: &name, Title: &name, ContextInfo: ci}
-		if wire != "" {
-			dm.Caption = &wire
-		}
-		msg = &waE2E.Message{DocumentMessage: dm}
-		m.media, _ = proto.Marshal(dm)
-	}
-	_ = b.store.SetMedia(b.ctx, chat, id, m.media)
+	msg, part := fileProto(out, up, mt, thumb)
+	_ = b.store.SetMedia(b.ctx, chat, id, part)
 	if err := b.deliver(cli, to, id, msg); err != nil {
 		return errors.New("The file wasn't sent.")
 	}
@@ -148,7 +99,7 @@ func (b *Bridge) sendFileAs(cli *whatsmeow.Client, to types.JID, path, caption, 
 }
 
 func (b *Bridge) markFailed(chat, id string) {
-	if got, err := b.store.SetStatus(b.ctx, chat, id, statusFailed); err == nil && got != nil {
+	if got, err := b.store.SetStatus(b.ctx, chat, id, core.StatusFailed); err == nil && got != nil {
 		b.emitMsg(chat, got)
 	}
 	b.markDirty()

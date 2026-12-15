@@ -225,7 +225,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     let selected = s.is_open(&c.jid);
                     let cursor = s.pane == Pane::List && pos == s.cursor;
                     let typing = s.typing.get(&c.jid).map(|(who, _)| who.as_str());
-                    let draft = s.drafts.get(&c.jid).map(|d| d.trim()).filter(|d| !d.is_empty());
+                    let draft = s.drafts.get(&c.jid).and_then(|d| d.preview());
                     // The keyboard cursor shows its row, as the selected message does in a chat.
                     let hidden = !cursor && !s.revealed(&format!("chat/{}", c.jid));
                     chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, &pal)
@@ -580,13 +580,17 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         send.child(icons::send(fg)).on_press(|s: &mut State, tx: &mut Tx| s.send_draft(tx))
     };
     let mut extra = None;
-    if let Some(id) = s.editing.as_ref().or(s.reply.as_ref())
-        && let Some(m) = s.messages.iter().find(|m| &m.id == id)
-    {
+    if let Some(id) = s.editing.as_ref().or(s.reply.as_ref()) {
         let editing = s.editing.is_some();
-        let author = if m.sender_name.is_empty() { &open.name } else { &m.sender_name };
-        let who = if editing { "Edit message".to_owned() } else if m.from_me { "Replying to yourself".to_owned() } else { format!("Replying to {}", format::name(author, s.sensor)) };
-        let quoted = if m.is_media() && m.text.is_empty() { "Photo".to_owned() } else { m.text.replace('\n', " ") };
+        let (who, quoted) = match s.messages.iter().find(|m| &m.id == id) {
+            Some(m) => {
+                let author = if m.sender_name.is_empty() { &open.name } else { &m.sender_name };
+                let who = if editing { "Edit message".to_owned() } else if m.from_me { "Replying to yourself".to_owned() } else { format!("Replying to {}", format::name(author, s.sensor)) };
+                (who, if m.is_media() && m.text.is_empty() { "Photo".to_owned() } else { m.text.replace('\n', " ") })
+            }
+            // Further back than the messages loaded, as an agent's draft can be.
+            None => ("Replying".to_owned(), "Older message".to_owned()),
+        };
         extra = Some(
             row().key("compose-extra").w_full().px(16.0).pt(10.0).gap(10.0).center_y().fill(p.header)
                 .child(
@@ -781,7 +785,8 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let prev = i.checked_sub(1).and_then(|j| s.messages.get(j));
     let contact = s.open.as_ref().map(|o| o.name.as_str()).unwrap_or_default();
     let day = fmt::day(m.ts);
-    let mut row_el = col().w_full();
+    // A message arrives complete: a long one must not grow in at the pace of streamed text.
+    let mut row_el = col().w_full().arrives_whole();
     if prev.and_then(|q| fmt::day(q.ts)) != day
         && let Some(d) = day
     {

@@ -29,7 +29,8 @@ fn now() -> i64 {
 fn drafted(s: &mut State) {
     chats(s);
     let jid = s.chats[0].jid.clone();
-    s.drafts.insert(jid, "sure, I'll check it this afternoon\nwill share the link".into());
+    let text = "sure, I'll check it this afternoon\nwill share the link".into();
+    s.drafts.insert(jid, crate::composer::Composer { text, ..Default::default() });
 }
 
 fn login(s: &mut State) {
