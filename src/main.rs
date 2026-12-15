@@ -511,6 +511,20 @@ impl State {
         true
     }
 
+    /// The people tagged in `text` as "@Name", picked or typed, from the open group's members.
+    /// Each tag is rewritten to the member's exact name so the bridge can find it.
+    pub fn take_tags(&mut self, text: &mut String) -> Vec<Member> {
+        let mut known: Vec<Member> = self.open.as_ref().and_then(|o| self.members.get(&o.jid)).cloned().unwrap_or_default();
+        for m in std::mem::take(&mut self.tagged) {
+            if !known.iter().any(|k| k.jid == m.jid) {
+                known.push(m);
+            }
+        }
+        let (out, tags) = find_tags(text, known);
+        *text = out;
+        tags
+    }
+
     /// Opens the file picker; picked files wait above the composer.
     pub fn pick_files(&mut self, tx: &mut Tx) {
         if self.open.is_none() {
@@ -704,7 +718,8 @@ impl State {
             Some(id) => self.send(Command::Edit { jid, id, text }),
             None => {
                 let reply = self.reply.take().unwrap_or_default();
-                let mentions = std::mem::take(&mut self.tagged).into_iter().filter(|m| text.contains(&format!("@{}", m.name))).collect();
+                let mut text = text;
+                let mentions = self.take_tags(&mut text);
                 self.send(Command::Send { jid, text, reply, mentions });
             }
         }
@@ -931,6 +946,69 @@ impl State {
 }
 
 /// Runs at frame start: loads photos, notices decoded ones, and clears an expired toast.
+/// Finds "@Name" tags of `members` in `text`, ignoring case, longest names first so "@Jordan Lee"
+/// wins over "@Jordan". Returns the text with each tag spelled as the member's name, and the
+/// members tagged, longest names first, as the bridge replaces them in that order.
+fn find_tags(text: &str, mut members: Vec<Member>) -> (String, Vec<Member>) {
+    members.retain(|m| !m.name.trim().is_empty());
+    members.sort_by_key(|m| std::cmp::Reverse(m.name.chars().count()));
+    let tag_len = |rest: &str, name: &str| -> Option<usize> {
+        let mut end = 0;
+        for n in name.chars() {
+            let c = rest[end..].chars().next()?;
+            if !c.to_lowercase().eq(n.to_lowercase()) {
+                return None;
+            }
+            end += c.len_utf8();
+        }
+        rest[end..].chars().next().is_none_or(|c| !c.is_alphanumeric()).then_some(end)
+    };
+    let (mut out, mut tagged) = (String::with_capacity(text.len()), vec![false; members.len()]);
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        let glued = text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+        let hit = (c == '@' && !glued).then(|| members.iter().enumerate().find_map(|(k, m)| tag_len(&text[i + 1..], &m.name).map(|n| (k, n)))).flatten();
+        match hit {
+            Some((k, n)) => {
+                out.push('@');
+                out.push_str(&members[k].name);
+                tagged[k] = true;
+                i += 1 + n;
+            }
+            None => {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    let tags = members.into_iter().zip(tagged).filter_map(|(m, t)| t.then_some(m)).collect();
+    (out, tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(jid: &str, name: &str) -> Member {
+        Member { jid: jid.into(), name: name.into() }
+    }
+
+    #[test]
+    fn typed_tags_become_mentions() {
+        let ms = vec![member("1@lid", "Jordan"), member("2@lid", "Jordan Lee"), member("3@lid", "Ana")];
+        let (text, tags) = find_tags("halo @jordan lee dan @ana, cc @Jordan. mail a@ana.id @anas", ms);
+        assert_eq!(text, "halo @Jordan Lee dan @Ana, cc @Jordan. mail a@ana.id @anas");
+        let jids: Vec<_> = tags.iter().map(|m| m.jid.as_str()).collect();
+        assert_eq!(jids, ["2@lid", "1@lid", "3@lid"]);
+    }
+
+    #[test]
+    fn no_tags_keeps_text() {
+        let (text, tags) = find_tags("harga @50rb", vec![member("1@lid", "Ana")]);
+        assert_eq!((text.as_str(), tags.len()), ("harga @50rb", 0));
+    }
+}
+
 fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     s.sync_images();
     let mut changed = s.finish_copy(tx);

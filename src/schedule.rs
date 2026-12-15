@@ -212,7 +212,8 @@ impl State {
         };
         let jid = open.jid.clone();
         let reply = self.reply.take().unwrap_or_default();
-        let mentions = std::mem::take(&mut self.tagged).into_iter().filter(|m| text.contains(&format!("@{}", m.name))).collect();
+        let mut text = text;
+        let mentions = self.take_tags(&mut text);
         let files = std::mem::take(&mut self.attachments).into_iter().map(|f| f.to_string_lossy().into_owned()).collect();
         let at = at.timestamp();
         self.draft.clear();
