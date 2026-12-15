@@ -58,7 +58,7 @@ func agentBridge(t *testing.T) (*Bridge, *bytes.Buffer) {
 func call(t *testing.T, b *Bridge, tool string, args any, hide ...string) (json.RawMessage, error) {
 	t.Helper()
 	raw, _ := json.Marshal(args)
-	return b.agentCall(agentReq{Tool: tool, Args: raw, Hide: hide})
+	return b.agentCall(agentReq{Tool: tool, Args: raw, Hide: hide}, false)
 }
 
 func TestAgentListChatsHidesChats(t *testing.T) {
@@ -268,7 +268,7 @@ func TestAgentSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	if _, ok, _ := callAgentSocket(dir, agentReq{Tool: "list_chats"}); ok {
+	if _, ok, _ := callAgentSocket(dir, false, agentReq{Tool: "list_chats"}); ok {
 		t.Fatal("reached a bridge that isn't there")
 	}
 	ln, err := b.serveAgents(dir)
@@ -282,12 +282,28 @@ func TestAgentSocket(t *testing.T) {
 	if _, err := b.serveAgents(dir); err == nil {
 		t.Fatal("a second bridge took over the socket")
 	}
-	res, ok, err := callAgentSocket(dir, agentReq{Tool: "list_chats", Hide: []string{"Budi"}})
+	res, ok, err := callAgentSocket(dir, false, agentReq{Tool: "list_chats", Hide: []string{"Budi"}})
 	if !ok || err != nil || strings.Contains(string(res), budi) || !strings.Contains(string(res), ibu) {
 		t.Fatalf("socket call: ok=%v err=%v %s", ok, err, res)
 	}
-	if _, _, err := callAgentSocket(dir, agentReq{Tool: "nope"}); err == nil {
+	if _, _, err := callAgentSocket(dir, false, agentReq{Tool: "nope"}); err == nil {
 		t.Fatal("unknown tool answered")
+	}
+	// The read-only socket reads but refuses to write.
+	if fi, _ := os.Stat(filepath.Join(dir, agentROSock)); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("read-only socket mode %v", fi.Mode().Perm())
+	}
+	if _, _, err := callAgentSocket(dir, true, agentReq{Tool: "list_chats"}); err != nil {
+		t.Fatalf("read-only read: %v", err)
+	}
+	for _, tool := range []string{"draft_reply", "schedule_message"} {
+		args, _ := json.Marshal(map[string]any{"jid": budi, "text": "x", "at": time.Now().Add(time.Hour).Format(time.RFC3339)})
+		if _, _, err := callAgentSocket(dir, true, agentReq{Tool: tool, Args: args}); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("read-only %s: %v", tool, err)
+		}
+	}
+	if items, _ := b.store.ListScheduled(b.ctx, ""); len(items) != 0 {
+		t.Fatal("read-only socket scheduled a message")
 	}
 	// A request with a misspelled top-level field is refused.
 	c, _ := net.Dial("unix", filepath.Join(dir, agentSock))
@@ -345,6 +361,27 @@ func TestMCPServer(t *testing.T) {
 	}
 	if !strings.Contains(lines[3], `"code":-32602`) || !strings.Contains(lines[4], `"code":-32601`) {
 		t.Fatalf("errors: %s / %s", lines[3], lines[4])
+	}
+
+	// A read-only server neither lists nor calls the tools that write.
+	s.readOnly, got = true, agentReq{}
+	in = strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"draft_reply","arguments":{"jid":"x","text":"y"}}}`,
+	}, "\n")
+	out.Reset()
+	if err := s.serve(strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
+	_ = json.Unmarshal([]byte(lines[0]), &list)
+	for _, tool := range list.Result.Tools {
+		if !readTool(tool.Name) {
+			t.Fatalf("read-only server lists %s", tool.Name)
+		}
+	}
+	if len(list.Result.Tools) != 3 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
+		t.Fatalf("read-only: %s / %s, forwarded %+v", lines[0], lines[1], got)
 	}
 }
 

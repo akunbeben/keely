@@ -24,6 +24,10 @@ Nothing is sent without the user: draft_reply puts text in the chat's composer f
 schedule_message queues a message that Keely sends at that time; only use it when the user asked for a scheduled message.
 Write replies in the language and tone of the chat.`
 
+const mcpReadOnlyInstructions = `These are the user's private WhatsApp chats in Keely.
+Find chats with list_chats (filter needs_reply shows who waits for an answer), then read_messages.
+This connection is read-only: it cannot draft, schedule or send messages.`
+
 type mcpTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -98,6 +102,30 @@ var mcpTools = []mcpTool{
 	},
 }
 
+// readTool reports whether a tool only reads. Unknown tools count as writing.
+func readTool(name string) bool {
+	for _, t := range mcpTools {
+		if t.Name == name {
+			return t.Annotations["readOnlyHint"] == true
+		}
+	}
+	return false
+}
+
+// toolsFor lists the tools an agent may call.
+func toolsFor(readOnly bool) []mcpTool {
+	if !readOnly {
+		return mcpTools
+	}
+	var out []mcpTool
+	for _, t := range mcpTools {
+		if readTool(t.Name) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 type rpcReq struct {
 	ID     json.RawMessage `json:"id,omitempty"`
 	Method string          `json:"method"`
@@ -110,19 +138,21 @@ type rpcErr struct {
 }
 
 type mcpServer struct {
-	hide []string
-	call func(agentReq) (json.RawMessage, error)
+	hide     []string
+	readOnly bool
+	call     func(agentReq) (json.RawMessage, error)
 }
 
 func runMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	data := fs.String("data", defaultDataDir(), "Keely's data folder")
 	hide := fs.String("hide", "", "comma-separated chats the agent may not see, by jid or exact name")
+	readOnly := fs.Bool("read-only", false, "offer only the tools that read; Keely refuses the others")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	s := &mcpServer{hide: splitList(*hide), call: func(req agentReq) (json.RawMessage, error) {
-		if res, ok, err := callAgentSocket(*data, req); ok {
+	s := &mcpServer{hide: splitList(*hide), readOnly: *readOnly, call: func(req agentReq) (json.RawMessage, error) {
+		if res, ok, err := callAgentSocket(*data, *readOnly, req); ok {
 			return res, err
 		}
 		b, closeAll, err := openOffline(*data)
@@ -130,7 +160,7 @@ func runMCP(args []string) error {
 			return nil, err
 		}
 		defer closeAll()
-		return b.agentCall(req)
+		return b.agentCall(req, *readOnly)
 	}}
 	return s.serve(os.Stdin, os.Stdout)
 }
@@ -212,6 +242,10 @@ func (s *mcpServer) handle(req rpcReq) (any, *rpcErr) {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
+		instructions := mcpInstructions
+		if s.readOnly {
+			instructions = mcpReadOnlyInstructions
+		}
 		version := mcpVersions[0]
 		if slices.Contains(mcpVersions, p.ProtocolVersion) {
 			version = p.ProtocolVersion
@@ -220,12 +254,12 @@ func (s *mcpServer) handle(req rpcReq) (any, *rpcErr) {
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "keely", "version": "0.1.0"},
-			"instructions":    mcpInstructions,
+			"instructions":    instructions,
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		return map[string]any{"tools": mcpTools}, nil
+		return map[string]any{"tools": toolsFor(s.readOnly)}, nil
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -234,7 +268,7 @@ func (s *mcpServer) handle(req rpcReq) (any, *rpcErr) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcErr{-32602, "invalid params"}
 		}
-		if !slices.ContainsFunc(mcpTools, func(t mcpTool) bool { return t.Name == p.Name }) {
+		if !slices.ContainsFunc(toolsFor(s.readOnly), func(t mcpTool) bool { return t.Name == p.Name }) {
 			return nil, &rpcErr{-32602, "unknown tool: " + p.Name}
 		}
 		res, err := s.call(agentReq{Tool: p.Name, Args: p.Arguments, Hide: s.hide})

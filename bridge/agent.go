@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -29,7 +30,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const agentSock = "agent.sock"
+// agent.sock serves every tool. agent-ro.sock serves only the read tools, for agents that must
+// never change anything, such as automations.
+const (
+	agentSock   = "agent.sock"
+	agentROSock = "agent-ro.sock"
+)
 
 type agentReq struct {
 	Tool string          `json:"tool"`
@@ -45,10 +51,41 @@ type agentResp struct {
 
 var errAppClosed = errors.New("Keely is not running. Ask the user to open it, then try again")
 
-// serveAgents listens for `keely-bridge mcp` on the data folder's socket. A live socket means
+type listeners []net.Listener
+
+func (ls listeners) Close() error {
+	for _, l := range ls {
+		l.Close()
+	}
+	return nil
+}
+
+// serveAgents listens for `keely-bridge mcp` on the data folder's sockets. A live socket means
 // another bridge runs on this data folder: it keeps it.
-func (b *Bridge) serveAgents(data string) (net.Listener, error) {
-	path := filepath.Join(data, agentSock)
+func (b *Bridge) serveAgents(data string) (io.Closer, error) {
+	var ls listeners
+	for _, name := range []string{agentSock, agentROSock} {
+		ln, err := listenAgents(filepath.Join(data, name))
+		if err != nil {
+			ls.Close()
+			return nil, err
+		}
+		ls = append(ls, ln)
+		readOnly := name == agentROSock
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go b.serveAgent(c, readOnly)
+			}
+		}()
+	}
+	return ls, nil
+}
+
+func listenAgents(path string) (net.Listener, error) {
 	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 		c.Close()
 		return nil, errors.New("another bridge already serves agents")
@@ -63,19 +100,10 @@ func (b *Bridge) serveAgents(data string) (net.Listener, error) {
 		ln.Close()
 		return nil, err
 	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go b.serveAgent(c)
-		}
-	}()
 	return ln, nil
 }
 
-func (b *Bridge) serveAgent(c net.Conn) {
+func (b *Bridge) serveAgent(c net.Conn, readOnly bool) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(time.Minute))
 	in := bufio.NewReader(c)
@@ -87,7 +115,7 @@ func (b *Bridge) serveAgent(c net.Conn) {
 	resp := agentResp{}
 	if err := strictJSON(line, &req); err != nil {
 		resp.Error = "bad request: " + err.Error()
-	} else if res, err := b.agentCall(req); err != nil {
+	} else if res, err := b.agentCall(req, readOnly); err != nil {
 		resp.Error = err.Error()
 	} else {
 		resp.Result = res
@@ -95,9 +123,14 @@ func (b *Bridge) serveAgent(c net.Conn) {
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
-// callAgentSocket sends one request to the running bridge. ok is false when no bridge listens.
-func callAgentSocket(data string, req agentReq) (res json.RawMessage, ok bool, err error) {
-	c, err := net.DialTimeout("unix", filepath.Join(data, agentSock), time.Second)
+// callAgentSocket sends one request to the running bridge, on the read-only socket when readOnly.
+// ok is false when no bridge listens.
+func callAgentSocket(data string, readOnly bool, req agentReq) (res json.RawMessage, ok bool, err error) {
+	sock := agentSock
+	if readOnly {
+		sock = agentROSock
+	}
+	c, err := net.DialTimeout("unix", filepath.Join(data, sock), time.Second)
 	if err != nil {
 		return nil, false, nil
 	}
@@ -156,8 +189,11 @@ func openOffline(data string) (*Bridge, func(), error) {
 	return b, closeAll, nil
 }
 
-// agentCall runs one tool and returns its result as JSON.
-func (b *Bridge) agentCall(req agentReq) (json.RawMessage, error) {
+// agentCall runs one tool and returns its result as JSON. A read-only caller gets only the read tools.
+func (b *Bridge) agentCall(req agentReq, readOnly bool) (json.RawMessage, error) {
+	if readOnly && !readTool(req.Tool) {
+		return nil, fmt.Errorf("%s is not available: this connection is read-only", req.Tool)
+	}
 	var res any
 	var err error
 	switch req.Tool {
