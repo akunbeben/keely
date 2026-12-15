@@ -415,6 +415,41 @@ func TestAgentSchedule(t *testing.T) {
 	}
 }
 
+// Tags an agent writes in a scheduled group message go out as real mentions.
+func TestAgentScheduleTags(t *testing.T) {
+	b, _ := agentBridge(t)
+	args := func(jid, text string) map[string]any {
+		return map[string]any{"jid": jid, "text": text, "at": time.Now().Add(time.Hour).Format(time.RFC3339)}
+	}
+	// Without the members a tag would go out as plain text: refuse, and queue nothing.
+	if _, err := call(t, b, "schedule_message", args(group, "pagi @Ana")); err == nil {
+		t.Fatal("scheduled a tag without the group's members")
+	}
+	if items, _ := b.store.ListScheduled(b.ctx, ""); len(items) != 0 {
+		t.Fatalf("scheduled: %+v", items)
+	}
+	// Text without a tag needs no members.
+	if _, err := call(t, b, "schedule_message", args(group, "kirim ke a@ana.id")); err != nil {
+		t.Fatal(err)
+	}
+	b.testMembers = []member{{"1@lid", "Jordan"}, {"2@lid", "Jordan Lee"}, {"3@lid", "Ana"}}
+	res, err := call(t, b, "schedule_message", args(group, "pagi @jordan lee dan @Ana"))
+	if err != nil || !strings.Contains(string(res), "Tagged: Jordan Lee, Ana.") {
+		t.Fatalf("%s %v", res, err)
+	}
+	items, _ := b.store.ListScheduled(b.ctx, "")
+	for _, m := range items {
+		if strings.HasPrefix(m.Text, "pagi") {
+			wire, jids, _ := tagWire(m.Text, m.Mentions)
+			if wire != "pagi @2 dan @3" || !reflect.DeepEqual(jids, []string{"2@lid", "3@lid"}) {
+				t.Fatalf("wire %q %v", wire, jids)
+			}
+			return
+		}
+	}
+	t.Fatalf("tagged message not stored: %+v", items)
+}
+
 // The MCP process reaches the running bridge over the socket.
 func TestAgentSocket(t *testing.T) {
 	b, _ := agentBridge(t)

@@ -28,6 +28,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -660,16 +661,35 @@ func (b *Bridge) agentSchedule(req agentReq) (any, error) {
 	if !at.After(time.Now()) {
 		return nil, errors.New("at must be in the future")
 	}
+	var tags []member
+	tagNote := ""
+	if jid, err := types.ParseJID(c.JID); err == nil && jid.Server == types.GroupServer && tagStartRe.MatchString(text) {
+		ctx, cancel := context.WithTimeout(b.ctx, 20*time.Second) // well inside the socket's minute
+		members, err := b.groupMembers(ctx, jid)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("nothing was scheduled: the group's members, needed for the @ tags, could not be loaded: %w", err)
+		}
+		text, tags = findTags(text, members)
+		names := make([]string, len(tags))
+		for i, t := range tags {
+			names[i] = t.Name
+		}
+		tagNote = " No @ in the text matches a member's name, so nobody is tagged."
+		if len(names) > 0 {
+			tagNote = " Tagged: " + strings.Join(names, ", ") + "."
+		}
+	}
 	raw := make([]byte, 8)
 	_, _ = rand.Read(raw)
-	m := Scheduled{ID: hex.EncodeToString(raw), JID: c.JID, Text: text, At: at.Unix()}
+	m := Scheduled{ID: hex.EncodeToString(raw), JID: c.JID, Text: text, Mentions: tags, At: at.Unix()}
 	if err := b.store.AddScheduled(b.ctx, m); err != nil {
 		return nil, err
 	}
 	b.emitScheduled()
 	b.wakeSchedule()
 	return map[string]any{"id": m.ID, "status": "Scheduled for " + c.Name + " at " + stamp(m.At) +
-		". Keely sends it then if it is open and online. The user can edit or cancel it in the app."}, nil
+		"." + tagNote + " Keely sends it then if it is open and online. The user can edit or cancel it in the app."}, nil
 }
 
 // describe renders a message's content as text, naming what isn't text.

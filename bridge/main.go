@@ -65,6 +65,8 @@ type Bridge struct {
 	offline bool // opened read-only by `keely-bridge mcp` while the app is closed
 
 	replyRules *ReplyRules // the words behind the "needs reply" mark
+
+	testMembers []member // tests only: every group's members, in place of asking WhatsApp
 }
 
 func openDB(path string) (*sql.DB, error) {

@@ -27,3 +27,18 @@ func TestTagWire(t *testing.T) {
 		t.Fatalf("got %q %v %v", wire, jids, names)
 	}
 }
+
+// The same cases as find_tags in main.rs.
+func TestFindTags(t *testing.T) {
+	ms := []member{{"1@lid", "Jordan"}, {"2@lid", "Jordan Lee"}, {"3@lid", "Ana"}}
+	text, tags := findTags("halo @jordan lee dan @ana, cc @Jordan. mail a@ana.id @anas", ms)
+	if text != "halo @Jordan Lee dan @Ana, cc @Jordan. mail a@ana.id @anas" {
+		t.Fatalf("text %q", text)
+	}
+	if len(tags) != 3 || tags[0].JID != "2@lid" || tags[1].JID != "1@lid" || tags[2].JID != "3@lid" {
+		t.Fatalf("tags %+v", tags)
+	}
+	if text, tags := findTags("harga @50rb", ms); text != "harga @50rb" || len(tags) != 0 {
+		t.Fatalf("no tags: %q %+v", text, tags)
+	}
+}

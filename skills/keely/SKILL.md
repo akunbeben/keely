@@ -70,7 +70,7 @@ In a group, `@Name` becomes a real tag when the user sends the draft. Use the me
 - `at` is RFC 3339 with an offset, such as `2026-12-16T08:00:00+07:00`. Check the current date and the user's timezone before you turn "tomorrow at 8" into a time.
 - If the user gave the chat, the text and the time, schedule it. If you wrote the text or had to assume any of them, show all three and ask first.
 - Afterwards, report the chat, the text and the exact time. Mention that Keely must be open and online then.
-- `@Name` stays plain text in a scheduled message.
+- In a group, `@Name` becomes a real tag. Use the member's name exactly as Keely shows it. The result lists who is tagged. If someone is missing, tell the user to fix it in the scheduled list.
 - You can't edit or cancel a scheduled message. The user does that in Keely. Don't schedule a corrected copy while the old one is still queued.
 
 ## Watch for new messages

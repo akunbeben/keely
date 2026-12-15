@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"go.mau.fi/whatsmeow"
 	"sort"
 	"strings"
@@ -155,15 +157,30 @@ func (b *Bridge) readActive() {
 
 // members sends the people in a group, for tagging.
 func (b *Bridge) members(chat string) {
-	cli := b.client()
 	jid, err := types.ParseJID(chat)
-	if cli == nil || err != nil || jid.Server != types.GroupServer || !cli.IsLoggedIn() {
+	if err != nil || jid.Server != types.GroupServer {
 		return
 	}
-	info, err := cli.GetGroupInfo(b.ctx, jid)
+	out, err := b.groupMembers(b.ctx, jid)
 	if err != nil {
 		b.log.Warnf("group info: %v", err)
 		return
+	}
+	b.emit(map[string]any{"t": "members", "jid": chat, "members": out})
+}
+
+// groupMembers asks WhatsApp who is in a group, the account itself left out.
+func (b *Bridge) groupMembers(ctx context.Context, jid types.JID) ([]member, error) {
+	if b.testMembers != nil {
+		return b.testMembers, nil
+	}
+	cli := b.client()
+	if cli == nil || !cli.IsLoggedIn() {
+		return nil, errors.New("not connected to WhatsApp")
+	}
+	info, err := cli.GetGroupInfo(ctx, jid)
+	if err != nil {
+		return nil, err
 	}
 	out := []member{}
 	for _, p := range info.Participants {
@@ -176,7 +193,7 @@ func (b *Bridge) members(chat string) {
 		}
 		out = append(out, member{JID: p.JID.ToNonAD().String(), Name: b.personName(pn, p.DisplayName)})
 	}
-	b.emit(map[string]any{"t": "members", "jid": chat, "members": out})
+	return out, nil
 }
 
 func (b *Bridge) send(chat, text, reply string, mentions []member) {

@@ -112,7 +112,7 @@ var mcpTools = []mcpTool{
 		Description: "Schedule a text message that Keely sends at the given time, if it is open and online then. It shows in the app's scheduled list, where the user can edit or cancel it. Use only when the user asked for a scheduled message. Needs Keely running.",
 		InputSchema: obj([]string{"jid", "text", "at"}, map[string]any{
 			"jid":  jidProp,
-			"text": prop("string", "The message text."),
+			"text": prop("string", "The message text. In a group, @Name tags the member with that exact name; the result lists who is tagged."),
 			"at":   prop("string", "When to send, RFC 3339 with an offset, such as 2026-12-16T08:00:00+07:00. Must be in the future."),
 		}),
 		Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
