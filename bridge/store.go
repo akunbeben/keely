@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -154,7 +155,98 @@ func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
 	if err := st.englishLabels(ctx); err != nil {
 		return nil, err
 	}
+	if err := st.arrivalOrder(ctx); err != nil {
+		return nil, err
+	}
 	return st, nil
+}
+
+// arrivalOrder records each message as it is stored, in arrivals, so agents can read what arrived
+// since they last looked, whatever its timestamp. A trigger records every insert, from any path.
+// AUTOINCREMENT never hands out a number twice, even after deletes. Messages stored before this
+// existed are recorded once, in stored order.
+func (s *Store) arrivalOrder(ctx context.Context) error {
+	if s.Meta(ctx, "arrivals") != "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS arrivals (seq INTEGER PRIMARY KEY AUTOINCREMENT, msg_chat TEXT NOT NULL, msg_id TEXT NOT NULL)`,
+		`INSERT INTO arrivals (msg_chat, msg_id) SELECT chat, id FROM messages ORDER BY rowid`,
+		`CREATE TRIGGER IF NOT EXISTS messages_arrival AFTER INSERT ON messages BEGIN
+			INSERT INTO arrivals (msg_chat, msg_id) VALUES (NEW.chat, NEW.id);
+		END`,
+		`INSERT INTO meta (k, v) VALUES ('arrivals', '1')`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+var errCursorAhead = errors.New("after_cursor is ahead of this Keely's messages, so its data was reset. Call read_new without after_cursor to start again")
+
+// Arrived returns messages stored after arrival number `after`, oldest first, up to `limit`, with
+// their chats, and the arrival number to continue from. Only messages from others unless fromMe;
+// only the given chats, if any. All of it comes from one snapshot, so a message stored meanwhile
+// is left for the next call, never skipped. With after < 0 it returns no messages, only the
+// newest arrival number.
+func (s *Store) Arrived(ctx context.Context, after int64, chats []string, fromMe bool, limit int) (out []found, next int64, more bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer tx.Rollback()
+	var top int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'arrivals'), 0)`).Scan(&top); err != nil {
+		return nil, 0, false, err
+	}
+	if after < 0 {
+		return nil, top, false, nil
+	}
+	if after > top {
+		return nil, 0, false, errCursorAhead
+	}
+	// A message deleted since it arrived drops out of the join.
+	q := `SELECT seq, chat, ` + msgCols + ` FROM arrivals JOIN messages ON chat = msg_chat AND id = msg_id
+		WHERE seq > ? AND seq <= ?`
+	args := []any{after, top}
+	if !fromMe {
+		q += ` AND from_me = 0`
+	}
+	if len(chats) > 0 {
+		q += ` AND msg_chat IN (?` + strings.Repeat(`, ?`, len(chats)-1) + `)`
+		for _, c := range chats {
+			args = append(args, c)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, q+` ORDER BY seq LIMIT ?`, append(args, limit+1)...)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rows.Close()
+	var seqs []int64
+	for rows.Next() {
+		var f found
+		var seq int64
+		f.Msg, err = scanMsg(rowScan(func(dest ...any) error { return rows.Scan(append([]any{&seq, &f.chat}, dest...)...) }))
+		if err != nil {
+			return nil, 0, false, err
+		}
+		out, seqs = append(out, f), append(seqs, seq)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if len(out) > limit {
+		return out[:limit], seqs[limit-1], true, nil
+	}
+	return out, top, false, nil
 }
 
 // englishLabels rewords, once, the labels older versions stored in Indonesian: calls, voice
@@ -540,6 +632,8 @@ func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 
 // Clear deletes every chat and message, after a logout.
 func (s *Store) Clear(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM messages; DELETE FROM chats; DELETE FROM meta; DELETE FROM scheduled;`)
+	// The arrival counter keeps counting, so a cursor from before never skips the messages that follow.
+	_, err := s.db.ExecContext(ctx, `DELETE FROM messages; DELETE FROM chats; DELETE FROM meta WHERE k != 'arrivals';
+		DELETE FROM scheduled; DELETE FROM arrivals;`)
 	return err
 }

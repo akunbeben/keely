@@ -72,6 +72,17 @@ var mcpTools = []mcpTool{
 		Annotations: readOnly,
 	},
 	{
+		Name:        "read_new",
+		Description: "Read messages that arrived since a cursor, across all chats, in the order Keely stored them. A message that arrives late, such as one delivered after Keely was offline, still comes after the cursor, whatever its timestamp. Call without after_cursor to get only the current next_cursor. Then pass each next_cursor back; repeat while has_more. Edits and deletions of earlier messages don't appear again. Does not mark messages read.",
+		InputSchema: obj(nil, map[string]any{
+			"after_cursor":    prop("string", "The next_cursor from the previous read_new. Omit it to start from now."),
+			"chats":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Only these chats, by jid from list_chats. Optional."},
+			"include_from_me": prop("boolean", "Include the user's own messages. Default false."),
+			"limit":           prop("integer", "Most messages. Default 100, at most 500."),
+		}),
+		Annotations: readOnly,
+	},
+	{
 		Name:        "search_messages",
 		Description: "Search message text and captions across all chats, or in one chat, newest first.",
 		InputSchema: obj([]string{"query"}, map[string]any{

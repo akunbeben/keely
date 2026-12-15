@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -203,6 +204,8 @@ func (b *Bridge) agentCall(req agentReq, readOnly bool) (json.RawMessage, error)
 		res, err = b.agentReadMessages(req)
 	case "search_messages":
 		res, err = b.agentSearch(req)
+	case "read_new":
+		res, err = b.agentReadNew(req)
 	case "draft_reply":
 		res, err = b.agentDraft(req)
 	case "schedule_message":
@@ -469,6 +472,59 @@ func (b *Bridge) pageBound(chat, name, v string) (*msgKey, error) {
 	return &k, nil
 }
 
+// chatMsg is a message with the chat it belongs to, for results that span chats.
+type chatMsg struct {
+	agentMsg
+	JID  string `json:"jid"`
+	Chat string `json:"chat"`
+}
+
+// agentReadNew returns the messages stored since a cursor, across chats, in the order they arrived.
+func (b *Bridge) agentReadNew(req agentReq) (any, error) {
+	var a struct {
+		After  string   `json:"after_cursor"`
+		Chats  []string `json:"chats"`
+		FromMe bool     `json:"include_from_me"`
+		Limit  int      `json:"limit"`
+	}
+	if err := parseArgs(req, &a); err != nil {
+		return nil, err
+	}
+	after := int64(-1)
+	if a.After != "" {
+		n, err := strconv.ParseInt(a.After, 10, 64)
+		if err != nil || n < 0 {
+			return nil, errors.New("after_cursor must be a next_cursor from read_new")
+		}
+		after = n
+	}
+	chats, err := b.visibleChats(req.Hide)
+	if err != nil {
+		return nil, err
+	}
+	byJID := make(map[string]Chat, len(chats))
+	for _, c := range chats {
+		byJID[c.JID] = c
+	}
+	for _, j := range a.Chats {
+		if _, ok := byJID[j]; !ok {
+			return nil, fmt.Errorf("unknown chat %q: use a jid from list_chats", j)
+		}
+	}
+	found, next, more, err := b.store.Arrived(b.ctx, after, a.Chats, a.FromMe, clamp(a.Limit, 100, 500))
+	if err != nil {
+		return nil, err
+	}
+	out := []chatMsg{}
+	for _, f := range found {
+		// Hidden chats are skipped here; the cursor still moves past their messages.
+		if c, ok := byJID[f.chat]; ok {
+			out = append(out, chatMsg{b.toAgentMsg(c, f.Msg), c.JID, c.Name})
+		}
+	}
+	return map[string]any{"messages": out, "next_cursor": strconv.FormatInt(next, 10), "has_more": more}, nil
+}
+
 func (b *Bridge) agentSearch(req agentReq) (any, error) {
 	var a struct {
 		Query string `json:"query"`
@@ -495,12 +551,7 @@ func (b *Bridge) agentSearch(req agentReq) (any, error) {
 		}
 	}
 	limit := clamp(a.Limit, 20, 100)
-	type hit struct {
-		agentMsg
-		JID  string `json:"jid"`
-		Chat string `json:"chat"`
-	}
-	out := []hit{}
+	out := []chatMsg{}
 	// Hidden chats are skipped here rather than in SQL, so fetch more and stop at the limit.
 	found, err := b.store.Search(b.ctx, strings.TrimSpace(a.Query), a.JID, limit+200)
 	if err != nil {
@@ -511,7 +562,7 @@ func (b *Bridge) agentSearch(req agentReq) (any, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, hit{b.toAgentMsg(c, f.Msg), c.JID, c.Name})
+		out = append(out, chatMsg{b.toAgentMsg(c, f.Msg), c.JID, c.Name})
 		if len(out) == limit {
 			break
 		}

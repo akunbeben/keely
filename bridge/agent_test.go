@@ -200,6 +200,102 @@ func TestAgentReadMessagesPages(t *testing.T) {
 	}
 }
 
+func TestAgentReadNew(t *testing.T) {
+	b, _ := agentBridge(t)
+	type feed struct {
+		Messages []chatMsg `json:"messages"`
+		Next     string    `json:"next_cursor"`
+		HasMore  bool      `json:"has_more"`
+	}
+	read := func(args map[string]any, hide ...string) (ids string, f feed) {
+		t.Helper()
+		res, err := call(t, b, "read_new", args, hide...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.Unmarshal(res, &f)
+		for _, m := range f.Messages {
+			ids += m.ID + " "
+		}
+		return strings.TrimSpace(ids), f
+	}
+	// Without a cursor: nothing yet, only where to start.
+	ids, start := read(map[string]any{})
+	if ids != "" || start.Next == "" || start.HasMore {
+		t.Fatalf("start: %+v", start)
+	}
+	old := time.Now().Unix() - 86400
+	ins := func(chat string, m Msg) {
+		if _, err := b.store.Insert(b.ctx, chat, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A message delivered late, with an old timestamp, still comes after the cursor.
+	ins(budi, Msg{ID: "n1", TS: old, Text: "telat"})
+	ins(budi, Msg{ID: "n2", TS: old + 1, Text: "dari aku", FromMe: true})
+	ins(ibu, Msg{ID: "n3", TS: old + 2, Text: "rahasia"})
+	ins(group, Msg{ID: "n4", TS: old + 3, Text: "rapat", Sender: "62813@s.whatsapp.net", SenderName: "Sari"})
+	_ = b.store.PutCall(b.ctx, budi, Msg{ID: "n5", TS: old + 4, Kind: kindCall, Text: "Missed voice call"})
+
+	if ids, f := read(map[string]any{"after_cursor": start.Next}, "Ibu"); ids != "n1 n4 n5" || f.HasMore || f.Messages[1].Chat != "Tim Ops" || f.Messages[1].JID != group {
+		t.Fatalf("feed: %q %+v", ids, f)
+	}
+	if ids, _ := read(map[string]any{"after_cursor": start.Next, "include_from_me": true, "chats": []string{budi}}); ids != "n1 n2 n5" {
+		t.Fatalf("one chat with mine: %q", ids)
+	}
+	// Pages: the cursor of a full page moves past the hidden message too.
+	ids, p1 := read(map[string]any{"after_cursor": start.Next, "limit": 2}, "Ibu")
+	if ids != "n1" || !p1.HasMore {
+		t.Fatalf("page 1: %q %+v", ids, p1)
+	}
+	ids, p2 := read(map[string]any{"after_cursor": p1.Next, "limit": 2}, "Ibu")
+	if ids != "n4 n5" || p2.HasMore {
+		t.Fatalf("page 2: %q %+v", ids, p2)
+	}
+	if ids, _ := read(map[string]any{"after_cursor": p2.Next}); ids != "" {
+		t.Fatalf("after the end: %q", ids)
+	}
+	// A replayed message isn't new, and a cleared store keeps counting up.
+	ins(budi, Msg{ID: "n1", TS: old, Text: "telat"})
+	_ = b.store.Clear(b.ctx)
+	ins(budi, Msg{ID: "n6", TS: old, Text: "setelah logout"})
+	if ids, _ := read(map[string]any{"after_cursor": p2.Next}); ids != "n6" {
+		t.Fatalf("after clear: %q", ids)
+	}
+	for _, bad := range []map[string]any{{"after_cursor": "x"}, {"after_cursor": "999999"}, {"chats": []string{"nope@s.whatsapp.net"}}} {
+		if _, err := call(t, b, "read_new", bad); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+}
+
+// Messages stored before arrival numbers existed are numbered once, in stored order.
+func TestArrivalOrderBackfill(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "chats.db")
+	db, _ := openDB(path)
+	st, err := openStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.Insert(ctx, budi, Msg{ID: "a", TS: 20, Text: "x"})
+	_, _ = st.Insert(ctx, budi, Msg{ID: "b", TS: 10, Text: "y"})
+	// As an older version left it: no trigger, no counter, no numbers.
+	for _, q := range []string{`DROP TRIGGER messages_arrival`, `DROP TABLE arrivals`, `DELETE FROM meta WHERE k = 'arrivals'`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, err = openStore(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.Insert(ctx, budi, Msg{ID: "c", TS: 5, Text: "z"})
+	got, next, _, err := st.Arrived(ctx, 0, nil, true, 10)
+	if err != nil || len(got) != 3 || got[0].ID != "a" || got[1].ID != "b" || got[2].ID != "c" || next != 3 {
+		t.Fatalf("backfill: %v next=%d %+v", err, next, got)
+	}
+}
+
 func TestAgentSearch(t *testing.T) {
 	b, _ := agentBridge(t)
 	res, err := call(t, b, "search_messages", map[string]any{"query": "INVOICE"}, "Ibu")
@@ -353,7 +449,7 @@ func TestMCPServer(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(lines[1]), &list)
-	if len(list.Result.Tools) != 5 {
+	if len(list.Result.Tools) != 6 {
 		t.Fatalf("tools: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], `"isError":false`) || got.Tool != "list_chats" || string(got.Args) != `{"filter":"unread"}` || got.Hide[0] != "Ibu" {
@@ -380,7 +476,7 @@ func TestMCPServer(t *testing.T) {
 			t.Fatalf("read-only server lists %s", tool.Name)
 		}
 	}
-	if len(list.Result.Tools) != 3 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
+	if len(list.Result.Tools) != 4 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
 		t.Fatalf("read-only: %s / %s, forwarded %+v", lines[0], lines[1], got)
 	}
 }
