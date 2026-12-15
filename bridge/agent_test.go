@@ -330,6 +330,31 @@ func TestAgentWhoamiAndMentions(t *testing.T) {
 	}
 }
 
+// Voice messages carry kind audio and their mimetype; old ones stored as text are marked once.
+func TestAgentAudio(t *testing.T) {
+	b, _ := agentBridge(t)
+	m := contentOf(&waE2E.Message{AudioMessage: &waE2E.AudioMessage{Mimetype: proto.String("audio/ogg; codecs=opus"), PTT: proto.Bool(true)}})
+	m.ID, m.TS = "v1", time.Now().Unix()
+	_, _ = b.store.Insert(b.ctx, budi, m)
+	_, _ = b.store.Insert(b.ctx, budi, Msg{ID: "v0", TS: time.Now().Unix() - 1, Text: "[Voice message]"})
+	_ = b.store.SetMeta(b.ctx, "audio_kind", "")
+	if err := b.store.audioKind(b.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Messages []agentMsg `json:"messages"`
+	}
+	res, _ := call(t, b, "read_messages", map[string]any{"jid": budi, "limit": 2})
+	_ = json.Unmarshal(res, &got)
+	if len(got.Messages) != 2 {
+		t.Fatalf("messages: %s", res)
+	}
+	old, voice := got.Messages[0], got.Messages[1]
+	if old.Kind != kindAudio || old.Text != "[Voice message]" || voice.Kind != kindAudio || voice.Mime != "audio/ogg; codecs=opus" || voice.Text != "[Voice message]" {
+		t.Fatalf("audio: %s", res)
+	}
+}
+
 func TestAgentSearch(t *testing.T) {
 	b, _ := agentBridge(t)
 	res, err := call(t, b, "search_messages", map[string]any{"query": "INVOICE"}, "Ibu")

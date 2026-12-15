@@ -25,6 +25,7 @@ const (
 	kindRevoked  = "revoked"
 	kindVideo    = "video"
 	kindDocument = "document"
+	kindAudio    = "audio" // a voice message or audio file; its Text is "[Voice message]"
 )
 
 type Msg struct {
@@ -158,10 +159,24 @@ func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
 	if err := st.englishLabels(ctx); err != nil {
 		return nil, err
 	}
+	if err := st.audioKind(ctx); err != nil {
+		return nil, err
+	}
 	if err := st.arrivalOrder(ctx); err != nil {
 		return nil, err
 	}
 	return st, nil
+}
+
+// audioKind marks, once, the voice messages older versions stored as plain text.
+func (s *Store) audioKind(ctx context.Context) error {
+	if s.Meta(ctx, "audio_kind") != "" {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET kind = ? WHERE kind = '' AND text = '[Voice message]'`, kindAudio); err != nil {
+		return err
+	}
+	return s.SetMeta(ctx, "audio_kind", "1")
 }
 
 // arrivalOrder records each message as it is stored, in arrivals, so agents can read what arrived

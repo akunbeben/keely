@@ -348,6 +348,14 @@ func (b *Bridge) forward(c command) {
 		}
 		dm.ContextInfo = ci
 		msg = &waE2E.Message{DocumentMessage: &dm}
+	case kindAudio:
+		// Voice messages from older versions kept no media to forward.
+		var am waE2E.AudioMessage
+		if len(src.media) == 0 || proto.Unmarshal(src.media, &am) != nil {
+			return
+		}
+		am.ContextInfo = ci
+		msg = &waE2E.Message{AudioMessage: &am}
 	case "":
 		if src.Text == "" {
 			return

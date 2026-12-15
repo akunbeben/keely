@@ -55,9 +55,11 @@ func contentOf(m *waE2E.Message) Msg {
 	if t := businessText(m); t != "" {
 		return Msg{Text: t}
 	}
+	if a := m.GetAudioMessage(); a != nil {
+		media, _ := proto.Marshal(a)
+		return Msg{Kind: kindAudio, Text: "[Voice message]", Size: int64(a.GetFileLength()), media: media}
+	}
 	switch {
-	case m.GetAudioMessage() != nil:
-		return Msg{Text: "[Voice message]"}
 	case m.GetDocumentWithCaptionMessage() != nil:
 		return contentOf(m.GetDocumentWithCaptionMessage().GetMessage())
 	case m.GetLocationMessage() != nil:

@@ -44,7 +44,7 @@ pub struct Msg {
     pub ts: i64,
     pub text: String,
     pub status: i8,
-    /// "" for text, else "image", "sticker", "video", "document", "revoked" or "call".
+    /// "" for text, else "image", "sticker", "video", "document", "revoked", "call" or "audio".
     #[serde(default)]
     pub kind: String,
     #[serde(default)]

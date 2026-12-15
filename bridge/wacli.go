@@ -257,7 +257,8 @@ func wacliMsg(text, mtype, caption, name, mime, dpath string, key, sha, encSHA [
 		m.Kind, m.Text, m.Caption = kindDocument, name, caption
 		media = &waE2E.DocumentMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime, FileName: &name}
 	case "audio":
-		return Msg{Text: "[Voice message]"}
+		m.Kind, m.Text = kindAudio, "[Voice message]"
+		media = &waE2E.AudioMessage{DirectPath: &dpath, MediaKey: key, FileSHA256: sha, FileEncSHA256: encSHA, FileLength: &length, Mimetype: &mime}
 	default:
 		return Msg{Text: text}
 	}

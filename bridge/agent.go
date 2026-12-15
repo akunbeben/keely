@@ -390,7 +390,7 @@ func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
 	case kindDocument:
 		a.Filename, a.Caption = m.Text, m.Caption
 	}
-	if m.Kind == kindImage || m.Kind == kindVideo || m.Kind == kindDocument || m.Kind == kindSticker {
+	if m.Kind == kindImage || m.Kind == kindVideo || m.Kind == kindDocument || m.Kind == kindSticker || m.Kind == kindAudio {
 		if _, blob, err := b.store.Media(b.ctx, c.JID, m.ID); err == nil {
 			a.Mime = storedMime(m.Kind, blob)
 		}
@@ -421,6 +421,8 @@ func storedMime(kind string, blob []byte) string {
 		m = &waE2E.DocumentMessage{}
 	case kindSticker:
 		m = &waE2E.StickerMessage{}
+	case kindAudio:
+		m = &waE2E.AudioMessage{}
 	default:
 		return ""
 	}
@@ -688,6 +690,8 @@ func describe(kind, text, caption string) string {
 		return join("[document: "+text+"]", caption)
 	case kindCall:
 		return join("[call]", text)
+	case kindAudio:
+		return text
 	default:
 		return join("["+kind+"]", text)
 	}
