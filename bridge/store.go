@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 )
 
@@ -313,6 +314,67 @@ func (s *Store) Recent(ctx context.Context, chat string, limit int) ([]Msg, erro
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// msgKey is a place in a chat's order, which is (ts, rowid).
+type msgKey struct{ ts, rowid int64 }
+
+// Page returns up to `limit` messages of a chat between after and before (both exclusive, nil for
+// no bound), oldest first. With after set it takes the oldest ones past it, else the newest. more
+// says whether messages remain past the page in that direction.
+func (s *Store) Page(ctx context.Context, chat string, after, before *msgKey, limit int) (msgs []Msg, more bool, err error) {
+	q := `SELECT rowid, ` + msgCols + ` FROM messages WHERE chat = ?`
+	args := []any{chat}
+	if after != nil {
+		q += ` AND (ts, rowid) > (?, ?)`
+		args = append(args, after.ts, after.rowid)
+	}
+	if before != nil {
+		q += ` AND (ts, rowid) < (?, ?)`
+		args = append(args, before.ts, before.rowid)
+	}
+	if after != nil {
+		q += ` ORDER BY ts, rowid LIMIT ?`
+	} else {
+		q += ` ORDER BY ts DESC, rowid DESC LIMIT ?`
+	}
+	rows, err := s.db.QueryContext(ctx, q, append(args, limit+1)...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	msgs = []Msg{}
+	for rows.Next() {
+		var rowid int64
+		m, err := scanMsg(rowScan(func(dest ...any) error { return rows.Scan(append([]any{&rowid}, dest...)...) }))
+		if err != nil {
+			return nil, false, err
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if more = len(msgs) > limit; more {
+		msgs = msgs[:limit]
+	}
+	if after == nil {
+		slices.Reverse(msgs)
+	}
+	return msgs, more, nil
+}
+
+type rowScan func(dest ...any) error
+
+func (f rowScan) Scan(dest ...any) error { return f(dest...) }
+
+// Key finds a message's place in its chat. ok is false for an unknown id.
+func (s *Store) Key(ctx context.Context, chat, id string) (k msgKey, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT ts, rowid FROM messages WHERE chat = ? AND id = ?`, chat, id).Scan(&k.ts, &k.rowid)
+	if err == sql.ErrNoRows {
+		return k, false, nil
+	}
+	return k, err == nil, err
 }
 
 // Unread lists the incoming messages not yet read in a chat, by sender ("" in a 1:1 chat).

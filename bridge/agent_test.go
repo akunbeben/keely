@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -149,6 +150,53 @@ func TestAgentMessageFields(t *testing.T) {
 	if !strings.Contains(string(res), `"from_me":false,"from":"Budi","sender_jid":"`+budi+`","sender_name":"Budi"`) ||
 		!strings.Contains(string(res), `"from_me":true,"from":"me"`) {
 		t.Fatalf("1:1 senders: %s", res)
+	}
+}
+
+func TestAgentReadMessagesPages(t *testing.T) {
+	b, _ := agentBridge(t)
+	base := time.Now().Unix() - 10000
+	for i := range 5 {
+		// Two messages share each second, so pages must break ties by arrival.
+		_, _ = b.store.Insert(b.ctx, ibu, Msg{ID: fmt.Sprintf("p%d", i), TS: base + int64(i/2), Text: "x", Status: statusRead})
+	}
+	type page struct {
+		Messages []agentMsg `json:"messages"`
+		HasMore  bool       `json:"has_more"`
+	}
+	read := func(args map[string]any) (ids string, more bool) {
+		t.Helper()
+		args["jid"] = ibu
+		res, err := call(t, b, "read_messages", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p page
+		_ = json.Unmarshal(res, &p)
+		for _, m := range p.Messages {
+			ids += m.ID + " "
+		}
+		return strings.TrimSpace(ids), p.HasMore
+	}
+	for _, c := range []struct {
+		args map[string]any
+		ids  string
+		more bool
+	}{
+		{map[string]any{"limit": 2}, "p4 i1", true},
+		{map[string]any{"limit": 2, "before": "p4"}, "p2 p3", true},
+		{map[string]any{"limit": 2, "before": "p2"}, "p0 p1", false},
+		{map[string]any{"limit": 2, "after": "p0"}, "p1 p2", true},
+		{map[string]any{"limit": 9, "after": "p2"}, "p3 p4 i1", false},
+		{map[string]any{"after": "p0", "before": "p3"}, "p1 p2", false},
+		{map[string]any{"after": time.Unix(base, 0).Format(time.RFC3339), "before": time.Unix(base+2, 0).Format(time.RFC3339)}, "p2 p3", false},
+	} {
+		if ids, more := read(c.args); ids != c.ids || more != c.more {
+			t.Fatalf("%v: got %q more=%v, want %q more=%v", c.args, ids, more, c.ids, c.more)
+		}
+	}
+	if _, err := call(t, b, "read_messages", map[string]any{"jid": ibu, "before": "b1"}); err == nil {
+		t.Fatal("accepted a message id from another chat")
 	}
 }
 

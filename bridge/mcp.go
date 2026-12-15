@@ -58,10 +58,12 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "read_messages",
-		Description: "Read a chat's newest messages, oldest first. Does not mark them read.",
+		Description: "Read a chat's messages, oldest first. Without bounds it returns the newest. has_more says whether more messages remain: pass before as the first message's id for older ones, or after as the last message's id for newer ones. Does not mark them read.",
 		InputSchema: obj([]string{"jid"}, map[string]any{
-			"jid":   jidProp,
-			"limit": prop("integer", "How many messages. Default 30, at most 200."),
+			"jid":    jidProp,
+			"limit":  prop("integer", "How many messages. Default 30, at most 200."),
+			"before": prop("string", "Only messages older than this message id from the chat, or this RFC 3339 time."),
+			"after":  prop("string", "Only messages newer than this message id from the chat, or this RFC 3339 time. With after, the page starts at the oldest match."),
 		}),
 		Annotations: readOnly,
 	},

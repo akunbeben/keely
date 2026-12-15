@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -378,8 +379,10 @@ func storedMime(kind string, blob []byte) string {
 
 func (b *Bridge) agentReadMessages(req agentReq) (any, error) {
 	var a struct {
-		JID   string `json:"jid"`
-		Limit int    `json:"limit"`
+		JID    string `json:"jid"`
+		Limit  int    `json:"limit"`
+		Before string `json:"before"`
+		After  string `json:"after"`
 	}
 	if err := parseArgs(req, &a); err != nil {
 		return nil, err
@@ -388,8 +391,16 @@ func (b *Bridge) agentReadMessages(req agentReq) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	after, err := b.pageBound(c.JID, "after", a.After)
+	if err != nil {
+		return nil, err
+	}
+	before, err := b.pageBound(c.JID, "before", a.Before)
+	if err != nil {
+		return nil, err
+	}
 	// Reading for an agent marks nothing read: the user hasn't seen these messages.
-	msgs, err := b.store.Recent(b.ctx, c.JID, clamp(a.Limit, 30, 200))
+	msgs, more, err := b.store.Page(b.ctx, c.JID, after, before, clamp(a.Limit, 30, 200))
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +408,29 @@ func (b *Bridge) agentReadMessages(req agentReq) (any, error) {
 	for _, m := range msgs {
 		out = append(out, b.toAgentMsg(c, m))
 	}
-	return map[string]any{"jid": c.JID, "name": c.Name, "messages": out}, nil
+	return map[string]any{"jid": c.JID, "name": c.Name, "messages": out, "has_more": more}, nil
+}
+
+// pageBound reads a before or after argument: a message id from this chat, or an RFC 3339 time.
+// Messages sent within the bound's second fall outside it either way.
+func (b *Bridge) pageBound(chat, name, v string) (*msgKey, error) {
+	if v == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		if name == "after" {
+			return &msgKey{t.Unix(), math.MaxInt64}, nil
+		}
+		return &msgKey{t.Unix(), math.MinInt64}, nil
+	}
+	k, ok, err := b.store.Key(b.ctx, chat, v)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%s must be a message id from this chat or an RFC 3339 time", name)
+	}
+	return &k, nil
 }
 
 func (b *Bridge) agentSearch(req agentReq) (any, error) {
