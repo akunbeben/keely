@@ -54,6 +54,8 @@ type Msg struct {
 	SenderName string `json:"sender_name,omitempty"`
 	// Names tagged in the text, each shown there as "@Name".
 	Mentions []string `json:"mentions,omitempty"`
+	// The JIDs tagged, as WhatsApp sent them: a phone number or a LID.
+	MentionJIDs []string `json:"-"`
 
 	media     []byte // the serialized media message, to download it later
 	thumbData []byte // the preview WhatsApp embeds in the message
@@ -140,6 +142,7 @@ var migrations = []string{
 	)`,
 	`ALTER TABLE scheduled ADD COLUMN files TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE scheduled ADD COLUMN part INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN mention_jids TEXT NOT NULL DEFAULT ''`,
 }
 
 func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
@@ -293,15 +296,18 @@ func (s *Store) englishLabels(ctx context.Context) error {
 }
 
 const msgCols = `id, from_me, ts, text, status, kind, w, h, file, thumb, edited, quote_id, quote_text, quote_from_me, forwarded,
-	quote_name, sender, sender_name, mentions, caption, size`
+	quote_name, sender, sender_name, mentions, caption, size, mention_jids`
 
 func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
 	var m Msg
-	var mentions string
+	var mentions, mentionJIDs string
 	err := row.Scan(&m.ID, &m.FromMe, &m.TS, &m.Text, &m.Status, &m.Kind, &m.W, &m.H, &m.File, &m.Thumb, &m.Edited,
-		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size)
+		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size, &mentionJIDs)
 	if mentions != "" {
 		m.Mentions = strings.Split(mentions, "\n")
+	}
+	if mentionJIDs != "" {
+		m.MentionJIDs = strings.Split(mentionJIDs, "\n")
 	}
 	return m, err
 }
@@ -310,10 +316,11 @@ func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
 func (s *Store) Insert(ctx context.Context, chat string, m Msg) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO messages (chat, id, from_me, ts, text, status, kind, media, w, h, thumb, file,
-			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size, mention_jids)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.media, m.W, m.H, m.Thumb, m.File,
-		m.QuoteID, m.QuoteText, m.QuoteFromMe, m.Forwarded, m.QuoteName, m.Sender, m.SenderName, strings.Join(m.Mentions, "\n"), m.Caption, m.Size)
+		m.QuoteID, m.QuoteText, m.QuoteFromMe, m.Forwarded, m.QuoteName, m.Sender, m.SenderName, strings.Join(m.Mentions, "\n"), m.Caption, m.Size,
+		strings.Join(m.MentionJIDs, "\n"))
 	if err != nil {
 		return false, err
 	}

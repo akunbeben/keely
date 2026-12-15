@@ -206,6 +206,8 @@ func (b *Bridge) agentCall(req agentReq, readOnly bool) (json.RawMessage, error)
 		res, err = b.agentSearch(req)
 	case "read_new":
 		res, err = b.agentReadNew(req)
+	case "whoami":
+		res, err = b.agentWhoami(req)
 	case "draft_reply":
 		res, err = b.agentDraft(req)
 	case "schedule_message":
@@ -347,13 +349,25 @@ type agentMsg struct {
 	QuoteID   string   `json:"quote_id,omitempty"`
 	QuoteText string   `json:"quote_text,omitempty"`
 	Mentions  []string `json:"mentions,omitempty"`
-	Edited    bool     `json:"edited,omitempty"`
-	Forwarded bool     `json:"forwarded,omitempty"`
+	// The JIDs tagged, as WhatsApp sent them (a phone number or a LID); only for messages
+	// received since Keely kept them.
+	MentionJIDs []string `json:"mention_jids,omitempty"`
+	MentionsMe  bool     `json:"mentions_me,omitempty"`
+	Edited      bool     `json:"edited,omitempty"`
+	Forwarded   bool     `json:"forwarded,omitempty"`
 }
 
 func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
 	a := agentMsg{ID: m.ID, At: stamp(m.TS), FromMe: m.FromMe, Text: describe(m.Kind, m.Text, m.Caption), Kind: m.Kind,
-		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, Edited: m.Edited, Forwarded: m.Forwarded}
+		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, MentionJIDs: m.MentionJIDs, Edited: m.Edited, Forwarded: m.Forwarded}
+	if cli := b.client(); cli != nil && cli.Store.ID != nil {
+		for _, j := range m.MentionJIDs {
+			user, _, _ := strings.Cut(j, "@")
+			if user == cli.Store.ID.User || (!cli.Store.LID.IsEmpty() && user == cli.Store.LID.User) {
+				a.MentionsMe = true
+			}
+		}
+	}
 	switch {
 	case m.FromMe:
 		a.From = "me"
@@ -470,6 +484,22 @@ func (b *Bridge) pageBound(chat, name, v string) (*msgKey, error) {
 		return nil, fmt.Errorf("%s must be a message id from this chat or an RFC 3339 time", name)
 	}
 	return &k, nil
+}
+
+// agentWhoami names the linked account: its phone JID, its LID and its WhatsApp name.
+func (b *Bridge) agentWhoami(req agentReq) (any, error) {
+	if err := parseArgs(req, &struct{}{}); err != nil {
+		return nil, err
+	}
+	cli := b.client()
+	if cli == nil || cli.Store.ID == nil {
+		return nil, errors.New("no WhatsApp account is linked: open Keely and link the phone first")
+	}
+	out := map[string]string{"jid": cli.Store.ID.ToNonAD().String(), "name": cli.Store.PushName}
+	if !cli.Store.LID.IsEmpty() {
+		out["lid"] = cli.Store.LID.ToNonAD().String()
+	}
+	return out, nil
 }
 
 // chatMsg is a message with the chat it belongs to, for results that span chats.
@@ -702,9 +732,9 @@ func (s *Store) Search(ctx context.Context, q, chat string, limit int) ([]found,
 	var out []found
 	for rows.Next() {
 		var f found
-		var mentions string
-		if err := rows.Scan(&f.chat, &f.ID, &f.FromMe, &f.TS, &f.Text, &f.Status, &f.Kind, &f.W, &f.H, &f.File, &f.Thumb, &f.Edited,
-			&f.QuoteID, &f.QuoteText, &f.QuoteFromMe, &f.Forwarded, &f.QuoteName, &f.Sender, &f.SenderName, &mentions, &f.Caption, &f.Size); err != nil {
+		var err error
+		f.Msg, err = scanMsg(rowScan(func(dest ...any) error { return rows.Scan(append([]any{&f.chat}, dest...)...) }))
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, f)

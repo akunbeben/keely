@@ -449,7 +449,11 @@ func (b *Bridge) applyContext(m *Msg, raw *waE2E.Message) {
 	// "@6281234" in the text becomes "@Name", as WhatsApp shows mentions.
 	for _, mj := range ci.GetMentionedJID() {
 		j, err := types.ParseJID(mj)
-		if err != nil || !strings.Contains(m.Text, "@"+j.User) {
+		if err != nil {
+			continue
+		}
+		m.MentionJIDs = append(m.MentionJIDs, j.ToNonAD().String())
+		if !strings.Contains(m.Text, "@"+j.User) {
 			continue
 		}
 		name, ok := b.mentionName(j.User)

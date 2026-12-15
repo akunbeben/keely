@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -296,6 +299,37 @@ func TestArrivalOrderBackfill(t *testing.T) {
 	}
 }
 
+func TestAgentWhoamiAndMentions(t *testing.T) {
+	b, _ := agentBridge(t)
+	if _, err := call(t, b, "whoami", map[string]any{}); err == nil || !strings.Contains(err.Error(), "no WhatsApp account") {
+		t.Fatalf("whoami unlinked: %v", err)
+	}
+	me := types.NewJID("62899", types.DefaultUserServer)
+	me.Device = 3
+	b.cli = whatsmeow.NewClient(&store.Device{ID: &me, LID: types.NewJID("777", types.HiddenUserServer), PushName: "Benny"}, nil)
+	res, err := call(t, b, "whoami", map[string]any{})
+	if err != nil || string(res) != `{"jid":"62899@s.whatsapp.net","lid":"777@lid","name":"Benny"}` {
+		t.Fatalf("whoami: %v %s", err, res)
+	}
+	if _, err := call(t, b, "whoami", map[string]any{"x": 1}); err == nil {
+		t.Fatal("whoami took an unknown argument")
+	}
+	// A tag by LID counts as a mention of the user; a tag of someone else doesn't.
+	m := Msg{ID: "g3", TS: time.Now().Unix(), Text: "@777 cek", Sender: "62813@s.whatsapp.net"}
+	b.applyContext(&m, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("@777 cek"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"777@lid"}}}})
+	// Stored and read back, as read_messages and read_new do.
+	_, _ = b.store.Insert(b.ctx, group, m)
+	stored, _ := b.store.Get(b.ctx, group, "g3")
+	c := Chat{JID: group, Name: "Tim Ops"}
+	if got := b.toAgentMsg(c, *stored); !got.MentionsMe || len(got.MentionJIDs) != 1 || got.MentionJIDs[0] != "777@lid" {
+		t.Fatalf("mention of me: %+v", got)
+	}
+	if got := b.toAgentMsg(c, Msg{ID: "g4", Text: "@Sari", MentionJIDs: []string{"62813@s.whatsapp.net"}}); got.MentionsMe {
+		t.Fatalf("mention of someone else: %+v", got)
+	}
+}
+
 func TestAgentSearch(t *testing.T) {
 	b, _ := agentBridge(t)
 	res, err := call(t, b, "search_messages", map[string]any{"query": "INVOICE"}, "Ibu")
@@ -449,7 +483,7 @@ func TestMCPServer(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(lines[1]), &list)
-	if len(list.Result.Tools) != 6 {
+	if len(list.Result.Tools) != 7 {
 		t.Fatalf("tools: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], `"isError":false`) || got.Tool != "list_chats" || string(got.Args) != `{"filter":"unread"}` || got.Hide[0] != "Ibu" {
@@ -476,7 +510,7 @@ func TestMCPServer(t *testing.T) {
 			t.Fatalf("read-only server lists %s", tool.Name)
 		}
 	}
-	if len(list.Result.Tools) != 4 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
+	if len(list.Result.Tools) != 5 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
 		t.Fatalf("read-only: %s / %s, forwarded %+v", lines[0], lines[1], got)
 	}
 }

@@ -83,6 +83,12 @@ var mcpTools = []mcpTool{
 		Annotations: readOnly,
 	},
 	{
+		Name:        "whoami",
+		Description: "The linked WhatsApp account: its jid (phone number), lid and name. Match them against a message's mention_jids or sender_jid.",
+		InputSchema: obj(nil, map[string]any{}),
+		Annotations: readOnly,
+	},
+	{
 		Name:        "search_messages",
 		Description: "Search message text and captions across all chats, or in one chat, newest first.",
 		InputSchema: obj([]string{"query"}, map[string]any{
