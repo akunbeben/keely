@@ -949,7 +949,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                     let badge = if m.file.is_empty() { format!("↓ {}", size_label(m.size)) } else { "▶".to_owned() };
                     pic = pic
                         .child(text(badge).font(ty::NAME).color(Color::WHITE).px(14.0).py(8.0).radius(18.0).fill(Color::srgba(0x00000099)))
-                        .on_press(move |s: &mut State, tx: &mut Tx| s.open_file(idx, tx));
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.view_file(idx, tx));
                     if m.text.is_empty() {
                         let (mt, _) = meta(m, Color::WHITE, p);
                         b = b.fill(fill).padding(3.0).child(pic.child(
@@ -971,7 +971,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                             .child(text(m.text.clone()).font(ty::BODY).color(p.bubble_text).truncate_middle())
                             .child(text(detail).font(ty::META).color(p.bubble_text.alpha(0.55))))
                         .child(text(if m.file.is_empty() { "↓" } else { "" }).font(ty::NAME).color(p.bubble_text.alpha(0.6)))
-                        .on_press(move |s: &mut State, tx: &mut Tx| s.open_file(idx, tx));
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.view_file(idx, tx));
                     b = b.fill(fill).padding(4.0).child(card);
                     let caption = Msg { text: m.caption.clone(), ..m.clone() };
                     if caption.text.is_empty() {

@@ -1,4 +1,4 @@
-//! Builds the Go WhatsApp bridge, and on macOS the Swift call helper, so `cargo run` works with
+//! Builds the Go WhatsApp bridge, and on macOS the Swift helpers, so `cargo run` works with
 //! no extra step.
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,15 +18,17 @@ fn main() {
     println!("cargo:rustc-env=KEELY_BRIDGE_BUILT={}", out.display());
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rerun-if-changed=call");
-        let out = out.with_file_name("keely-call");
-        let status = Command::new("swiftc")
-            .args(["-O", "-o"])
-            .arg(&out)
-            .arg("call/main.swift")
-            .status()
-            .expect("`swiftc` is needed to build the call helper (xcode-select --install)");
-        assert!(status.success(), "building the call helper failed");
-        println!("cargo:rustc-env=KEELY_CALL_BUILT={}", out.display());
+        for (dir, name, var) in [("call", "keely-call", "KEELY_CALL_BUILT"), ("preview", "keely-preview", "KEELY_PREVIEW_BUILT")] {
+            println!("cargo:rerun-if-changed={dir}");
+            let out = out.with_file_name(name);
+            let status = Command::new("swiftc")
+                .args(["-O", "-o"])
+                .arg(&out)
+                .arg(format!("{dir}/main.swift"))
+                .status()
+                .expect("`swiftc` is needed to build the macOS helpers (xcode-select --install)");
+            assert!(status.success(), "building {name} failed");
+            println!("cargo:rustc-env={var}={}", out.display());
+        }
     }
 }

@@ -16,6 +16,8 @@ mod login;
 mod menus;
 mod notify;
 mod overview;
+#[cfg(target_os = "macos")]
+mod preview;
 mod qr;
 mod scenes;
 mod composer;
@@ -568,19 +570,35 @@ impl State {
         true
     }
 
-    /// Opens a video or document in the system's app, downloading it first if needed.
-    pub fn open_file(&mut self, idx: usize, tx: &mut Tx) {
+    /// Previews a video or document, downloading it first if needed.
+    pub fn view_file(&mut self, idx: usize, tx: &mut Tx) {
         let (Some(open), Some(m)) = (&self.open, self.messages.get(idx)) else { return };
         if !m.file.is_empty() {
-            if tx.open_path(&m.file).is_err() {
-                self.notify("Can't open the file", tx);
-            }
+            let m = m.clone();
+            self.show_file(&m, tx);
             return;
         }
         let (jid, id) = (open.jid.clone(), m.id.clone());
         self.downloading.insert(id.clone());
         self.send(Command::Download { jid, id });
         self.notify("Downloading…", tx);
+    }
+
+    /// Shows the file of `m` in Quick Look on macOS, and in the system's app elsewhere.
+    fn show_file(&mut self, m: &Msg, tx: &mut Tx) {
+        #[cfg(target_os = "macos")]
+        if !preview::show(&m.file, &m.line()) {
+            self.notify("Can't open the file", tx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.open_in_app(&m.file, tx);
+    }
+
+    /// Opens a downloaded file in the system's app.
+    pub fn open_in_app(&mut self, file: &str, tx: &mut Tx) {
+        if tx.open_path(file).is_err() {
+            self.notify("Can't open the file", tx);
+        }
     }
 
     pub fn toggle_sensor(&mut self, tx: &mut Tx) {
@@ -875,13 +893,13 @@ impl State {
                     }
                     return;
                 }
-                match self.messages.iter_mut().rev().find(|m| m.id == msg.id) {
-                    Some(m) => {
-                        // A file asked for opens once its download lands.
-                        if !msg.file.is_empty() && m.file.is_empty() && self.downloading.remove(&msg.id) {
-                            let _ = tx.open_path(&msg.file);
+                match self.messages.iter().rposition(|m| m.id == msg.id) {
+                    Some(i) => {
+                        // A file asked for shows once its download lands.
+                        if !msg.file.is_empty() && self.messages[i].file.is_empty() && self.downloading.remove(&msg.id) {
+                            self.show_file(&msg, tx);
                         }
-                        *m = msg;
+                        self.messages[i] = msg;
                     }
                     None => {
                         let mine = msg.from_me;

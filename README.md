@@ -90,7 +90,7 @@ Vim style. Press `?` in the app for the full list.
 | --- | --- |
 | `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | Move in the chat list or the open chat (counts work: `5j`) |
 | `h` `l` | Chat list / open chat |
-| `Enter` `o` | Open chat and type · open photo |
+| `Enter` `o` | Open chat and type · open photo · preview video or file (Quick Look on macOS) |
 | `i` `a` | Type a message; `Esc` back to Normal |
 | `J` `K`, `n` | Next / previous chat, next unread chat |
 | `/` | Search chats (`Ctrl-n` `Ctrl-p` to pick) |

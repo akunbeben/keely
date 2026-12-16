@@ -425,7 +425,7 @@ fn activate(s: &mut State, tx: &mut Tx) {
         Pane::Chat if s.open.is_none() => s.overview_open(tx),
         Pane::Chat => match s.msel {
             Some(i) if s.messages.get(i).is_some_and(|m| m.is_media()) => s.view_photo(i),
-            Some(i) if s.messages.get(i).is_some_and(|m| m.is_file()) => s.open_file(i, tx),
+            Some(i) if s.messages.get(i).is_some_and(|m| m.is_file()) => s.view_file(i, tx),
             _ => s.insert_composer(tx),
         },
     }

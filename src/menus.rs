@@ -19,7 +19,15 @@ pub fn message(s: &mut State, idx: usize, press: PointerPress, tx: &mut Tx) {
         menu = menu.item(PopupItem::new("view", "View photo")).item(PopupItem::new("copy-photo", "Copy photo"));
     }
     if m.is_file() {
-        menu = menu.item(PopupItem::new("open-file", if m.file.is_empty() { "Download and open" } else { "Open file" }));
+        let quick_look = cfg!(target_os = "macos");
+        if m.file.is_empty() {
+            menu = menu.item(PopupItem::new("view-file", if quick_look { "Download and preview" } else { "Download and open" }));
+        } else {
+            if quick_look {
+                menu = menu.item(PopupItem::new("view-file", "Preview"));
+            }
+            menu = menu.item(PopupItem::new("open-file", "Open in app"));
+        }
     }
     if !m.text.is_empty() && !revoked {
         menu = menu.item(PopupItem::new("copy", "Copy text"));
@@ -44,7 +52,8 @@ pub fn message(s: &mut State, idx: usize, press: PointerPress, tx: &mut Tx) {
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked {
         Some("reply") => s.start_reply(idx, tx),
         Some("view") => s.view_photo(idx),
-        Some("open-file") => s.open_file(idx, tx),
+        Some("view-file") => s.view_file(idx, tx),
+        Some("open-file") => s.open_in_app(&file, tx),
         Some("copy") => s.copy_text(tx),
         Some("copy-photo") => s.copy_photo(idx, tx),
         Some("edit") => s.start_edit(idx, tx),

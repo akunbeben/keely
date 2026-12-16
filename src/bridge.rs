@@ -160,7 +160,7 @@ impl Msg {
         matches!(self.kind.as_str(), "revoked" | "call")
     }
 
-    /// A video or document, which opens in the system's app.
+    /// A video or document, which Quick Look or the system's app shows.
     pub fn is_file(&self) -> bool {
         matches!(self.kind.as_str(), "video" | "document")
     }

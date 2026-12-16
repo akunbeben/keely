@@ -21,7 +21,8 @@ Darwin)
 	osascript -e 'quit app "Keely"' >/dev/null 2>&1 || true
 	rm -rf "$app"
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-	cp "$bin" "$bridge" "$(dirname "$bridge")/keely-call" "$app/Contents/MacOS/"
+	helpers=$(dirname "$bridge")
+	cp "$bin" "$bridge" "$helpers/keely-call" "$helpers/keely-preview" "$app/Contents/MacOS/"
 	cp assets/icon.icns "$app/Contents/Resources/icon.icns"
 	cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
