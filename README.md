@@ -84,7 +84,9 @@ macOS only, for personal chats. The call buttons at the top right of a chat open
 
 ## Keys
 
-Vim style. Press `?` in the app for the full list.
+Vim style by default. Press `?` in the app for the full list.
+
+Prefer the mouse? Click `help` at the bottom of the chat list and choose Simple. Letters then always type, and a menu button shows on each chat and message under the pointer.
 
 | Keys | Action |
 | --- | --- |

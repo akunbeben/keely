@@ -21,6 +21,8 @@ mod overview;
 mod preview;
 mod qr;
 mod scenes;
+mod settings;
+mod simple;
 mod composer;
 mod schedule;
 mod theme;
@@ -33,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use bridge::{Bridge, Chat, Command, Event, Member, Msg, Scheduled};
 use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Titlebar, Tx};
+use simple::Style;
 
 pub enum Conn {
     Starting,
@@ -92,6 +95,10 @@ pub struct State {
     pub search: TextEdit,
     /// Highlighted row in the filtered chat list.
     pub cursor: usize,
+    /// Vim keys, or the Simple style for people who mostly use the mouse.
+    pub style: Style,
+    /// Where the choices are saved; `None` in tests and headless renders.
+    settings: Option<std::path::PathBuf>,
     pub mode: Mode,
     pub pane: Pane,
     /// Selected message in the chat pane, as an index into `messages`.
@@ -181,6 +188,8 @@ impl Default for State {
             msg_cache: cache::MsgCache::new(8),
             search: TextEdit::default(),
             cursor: 0,
+            style: Style::default(),
+            settings: None,
             mode: Mode::Normal,
             pane: Pane::List,
             msel: None,
@@ -314,7 +323,8 @@ impl State {
             self.cursor = p;
         }
         let picked = self.attach_forward(tx);
-        if insert || picked {
+        // In the Simple style an open chat is always ready to type in.
+        if insert || picked || self.style.is_simple() {
             self.insert_composer(tx);
         } else {
             self.normal(Pane::Chat, tx);
@@ -359,9 +369,36 @@ impl State {
         self.pane = if self.open.is_none() { Pane::List } else { pane };
         self.pending.clear();
         if self.pane == Pane::Chat && self.msel.is_none_or(|i| i >= self.messages.len()) {
-            self.msel = self.messages.len().checked_sub(1);
+            self.select_last();
         }
         tx.blur();
+    }
+
+    /// Where focus goes once something closes: the composer in the Simple style, else Normal mode.
+    pub fn rest(&mut self, pane: Pane, tx: &mut Tx) {
+        if self.style.is_simple() && pane == Pane::Chat && self.open.is_some() {
+            self.insert_composer(tx);
+        } else {
+            self.normal(pane, tx);
+        }
+    }
+
+    /// Selects the newest message, where Normal mode starts. The Simple style has no resting
+    /// selection: only what was asked for is marked.
+    fn select_last(&mut self) {
+        self.msel = if self.style.is_simple() { None } else { self.messages.len().checked_sub(1) };
+    }
+
+    /// Changes how the keyboard works and remembers it.
+    pub fn choose_style(&mut self, style: Style, tx: &mut Tx) {
+        self.style = style;
+        self.pending.clear();
+        self.msel = None;
+        if let Some(path) = &self.settings
+            && settings::save_style(path, style).is_err()
+        {
+            self.notify("Couldn't save the setting", tx);
+        }
     }
 
     /// A field gained or lost focus by any means (keys or the pointer): keep the mode in step.
@@ -371,8 +408,8 @@ impl State {
             self.pane = pane;
         } else if self.mode == Mode::Insert && self.pane == pane {
             self.mode = Mode::Normal;
-            if pane == Pane::Chat && self.msel.is_none() {
-                self.msel = self.messages.len().checked_sub(1);
+            if pane == Pane::Chat && (self.msel.is_none() || self.style.is_simple()) {
+                self.select_last();
             }
         }
     }
@@ -471,8 +508,7 @@ impl State {
     /// `Space x`: opens the first link in the selected message.
     pub fn open_selected_link(&mut self, tx: &mut Tx) {
         let Some(m) = self.msel.and_then(|i| self.messages.get(i)) else { return };
-        let colors = format::Colors { link: rune::Color::BLACK, code_bg: rune::Color::BLACK };
-        match format::parse(&m.text, &colors).links.into_iter().next() {
+        match format::links(&m.text).into_iter().next() {
             Some(link) => self.open_link(&link, tx),
             None => self.notify("No link in this message", tx),
         }
@@ -781,7 +817,7 @@ impl State {
     pub fn close_dialog(&mut self, tx: &mut Tx) {
         self.dialog = None;
         self.checking = false;
-        self.normal(self.pane, tx);
+        self.rest(self.pane, tx);
     }
 
     pub fn show_dialog(&mut self, d: Dialog, tx: &mut Tx) {
@@ -885,7 +921,7 @@ impl State {
                         None => self.viewer = None,
                     }
                     if self.mode == Mode::Normal && self.pane == Pane::Chat {
-                        self.msel = self.messages.len().checked_sub(1);
+                        self.select_last();
                     }
                     self.sync_images();
                     tx.settle();
@@ -1150,6 +1186,109 @@ mod tests {
         });
     }
 
+    /// An app in the Simple style with two chats, the first open on a message with a link.
+    fn simple_app() -> rune::Runtime<State> {
+        let mut rt = app();
+        rt.update(|s, tx| {
+            let chat = |jid: &str, name: &str| Chat { jid: jid.into(), name: name.into(), ..Default::default() };
+            s.chats = vec![chat("1@s.whatsapp.net", "Budi"), chat("2@s.whatsapp.net", "Ana")];
+            s.choose_style(Style::Simple, tx);
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), false, tx);
+            s.messages = vec![Msg { id: "m1".into(), ts: 1_765_850_000, text: "cek https://a.id ya".into(), ..Default::default() }];
+        });
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    /// Presses a key as the window hears it. Whether the app took it.
+    fn press(rt: &mut rune::Runtime<State>, key: rune::Key) -> bool {
+        let mut took = false;
+        rt.update(|s, tx| took = keys::capture(s, &rune::KeyEvent { key, mods: rune::Mods::NONE }, tx));
+        rt.frame(1.0 / 60.0);
+        took
+    }
+
+    #[test]
+    fn simple_letters_go_to_the_message_not_to_commands() {
+        let mut rt = simple_app();
+        rt.update(|_, tx| assert_eq!(tx.focused(), Some("composer"), "an open chat is ready to type in"));
+        rt.update(|s, tx| {
+            s.pane = Pane::List;
+            tx.blur();
+        });
+        rt.frame(1.0 / 60.0);
+        // In Vim, `s` in the list archives the chat under the cursor.
+        assert!(press(&mut rt, rune::Key::Text("s".into())));
+        rt.update(|s, tx| {
+            assert_eq!(s.draft.text, "s");
+            assert!(s.toast.is_none() && s.dialog.is_none());
+            assert_eq!(tx.focused(), Some("composer"));
+        });
+        assert!(!press(&mut rt, rune::Key::Text("i".into())), "the focused field types by itself");
+        // Escape drops the reply first, then closes the chat and keeps its draft.
+        rt.update(|s, tx| s.start_reply(0, tx));
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.reply.is_none() && s.open.is_some()));
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.open.is_none() && s.drafts.contains_key("1@s.whatsapp.net")));
+        // With no chat open, typing searches and Enter opens the result.
+        press(&mut rt, rune::Key::Text("a".into()));
+        rt.update(|s, _| s.search.replace_text("ana"));
+        press(&mut rt, rune::Key::Enter);
+        rt.update(|s, _| assert!(s.is_open("2@s.whatsapp.net")));
+    }
+
+    #[test]
+    fn simple_menu_buttons_open_the_menus() {
+        let mut rt = simple_app();
+        rt.click("msg-menu/m1");
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("reply")).unwrap();
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            assert_eq!(s.reply.as_deref(), Some("m1"));
+            assert_eq!(tx.focused(), Some("composer"));
+        });
+        // The chat's button opens its menu without opening the chat.
+        rt.click("chat-menu/2@s.whatsapp.net");
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(None).unwrap();
+        rt.update(|s, _| assert!(s.is_open("1@s.whatsapp.net")));
+        rt.click("chat-menu/1@s.whatsapp.net");
+        rt.resolve_popup(Some("close")).unwrap();
+        rt.update(|s, _| assert!(s.open.is_none()));
+    }
+
+    #[test]
+    fn a_link_in_a_message_opens_on_click() {
+        let mut rt = simple_app();
+        let (x, y) = rt.find("https://a.id").expect("the link is pressable");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), ["https://a.id"]);
+    }
+
+    #[test]
+    fn the_style_switches_from_the_help_sheet() {
+        let mut rt = simple_app();
+        let shows = |rt: &rune::Runtime<State>, key: &str| rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key));
+        assert!(shows(&rt, "msg-menu/m1") && !shows(&rt, "mode"));
+        rt.click("help");
+        rt.frame(1.0 / 60.0);
+        rt.click("style/Vim");
+        rt.update(|s, tx| {
+            assert!(s.style == Style::Vim);
+            s.close_dialog(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!shows(&rt, "msg-menu/m1") && shows(&rt, "mode"));
+        // The sensor button works in both styles.
+        rt.click("sensor");
+        rt.update(|s, _| assert!(s.sensor));
+    }
+
     #[test]
     fn an_edit_outlives_its_cancelled_schedule() {
         let mut rt = app();
@@ -1286,5 +1425,13 @@ fn main() {
         .on_focus(|s: &mut State, on, _| s.set_focused(on));
     let handle = app.handle();
     notify::install(handle.clone());
-    app.on_ready(move |_| start_bridge(handle.clone())).run();
+    app.on_ready(move |_| {
+        handle.update(|s, _| {
+            let path = bridge::data_dir().join("settings.json");
+            s.style = settings::load_style(&path);
+            s.settings = Some(path);
+        });
+        start_bridge(handle.clone());
+    })
+    .run();
 }

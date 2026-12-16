@@ -1,6 +1,6 @@
 //! The window: login, chat list, conversation, photo viewer and dialogs.
 
-use rune::{Color, Cx, El, InlineBox, ScrollSpec, SurfaceFit, Transition, Tx, canvas, col, el, memo, rich, row, spacer, text, text_input};
+use rune::{Color, Cx, El, InlineBox, Link, PointerPress, ScrollSpec, SurfaceFit, Transition, Tx, canvas, col, el, memo, rich, row, spacer, text, text_input};
 
 use crate::bridge::{Chat, Msg};
 use crate::format::{self, Colors};
@@ -146,7 +146,7 @@ fn picking(s: &State, p: &Pal) -> El {
                     .child(text("✕").font(ty::SMALL).color(p.muted))
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         s.cancel_pick();
-                        s.normal(Pane::Chat, tx);
+                        s.rest(Pane::Chat, tx);
                     }),
             ),
     )
@@ -170,7 +170,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             row().key("new-chat")
                 .role("button")
                 .label("New chat")
-                .help("New chat (c)")
+                .help(s.style.tip("New chat", "c"))
                 .size(32.0, 32.0)
                 .radius(16.0)
                 .center()
@@ -195,7 +195,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .on_focus_change(|s: &mut State, on, _: &mut Tx| s.field_focus(Pane::List, on));
     let search = row().w_full().px(12.0).pb(10.0).child(
         row()
-            .help("Search chats (/)")
+            .help(s.style.tip("Search chats", "/"))
             .w_full()
             .h(38.0)
             .pl(12.0)
@@ -218,7 +218,11 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     } else if s.chats.is_empty() {
         col().w_full().grow(1.0).center().gap(6.0).padding(24.0)
             .child(text("No chats yet").font(ty::NAME).color(p.muted))
-            .child(text("Press c to start a new chat").font(ty::PREVIEW).color(p.faint))
+            .child(if s.style.is_simple() {
+                button("first-chat", "New chat", None, Btn::Primary, p).on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::NewChat, tx))
+            } else {
+                text("Press c to start a new chat").font(ty::PREVIEW).color(p.faint)
+            })
     } else if visible.is_empty() && !s.archived_view && !s.chats.iter().any(|c| c.archived) {
         col().w_full().grow(1.0).center().padding(24.0)
             .child(text("No matching chats").font(ty::PREVIEW).color(p.faint))
@@ -249,7 +253,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     let draft = s.drafts.get(&c.jid).and_then(|d| d.preview());
                     // The keyboard cursor shows its row, as the selected message does in a chat.
                     let hidden = !cursor && !s.revealed(&format!("chat/{}", c.jid));
-                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, &pal)
+                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), &pal)
                 },
             )
             .virtual_row_heights(|_: &State, _| ROW_H)
@@ -262,22 +266,29 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .child(list)
     };
 
+    let simple = s.style.is_simple();
+    let help = row().key("help").role("button").label("Help").gap(6.0).center_y().px(6.0).h(28.0).radius(8.0)
+        .hover_fill(p.hover)
+        .on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::Help, tx));
     let footer = row()
         .w_full()
         .h(48.0)
         .px(14.0)
         .gap(10.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(mode_pill(s, p))
-        .child(spacer())
-        .child(
-            row().key("help").role("button").label("Bantuan").gap(6.0).center_y().px(6.0).h(28.0).radius(8.0)
-                .hover_fill(p.hover)
-                .child(text("help").font(ty::SMALL).color(p.faint))
-                .child(kbd("?", p))
-                .on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::Help, tx)),
-        );
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line);
+    let footer = if simple {
+        footer
+            .child(help.child(icons::help(p.muted)).child(text("Help").font(ty::SMALL).color(p.muted)))
+            .child(spacer())
+            .child(sensor_button(s, p))
+    } else {
+        footer
+            .child(mode_pill(s, p))
+            .child(spacer())
+            .child(sensor_button(s, p))
+            .child(help.child(text("help").font(ty::SMALL).color(p.faint)).child(kbd("?", p)))
+    };
 
     col()
         .key("sidebar")
@@ -336,7 +347,7 @@ fn archive_row(s: &State, p: &Pal) -> El {
         return el();
     }
     let label = if s.archived_view { "← Back to chats".to_owned() } else { "Archived".to_owned() };
-    let mut r = row().key("archived").role("button").label(label.clone()).help("Space a").w_full().h(44.0).px(14.0).gap(14.0).center_y().radius(10.0)
+    let mut r = row().key("archived").role("button").label(label.clone()).help(if s.style.is_simple() { "" } else { "Space a" }).w_full().h(44.0).px(14.0).gap(14.0).center_y().radius(10.0)
         .hover_fill(p.hover)
         .child(icons::archive(p.accent))
         .child(text(label).font(ty::NAME).color(p.text).grow(1.0))
@@ -356,7 +367,7 @@ fn scheduled_row(s: &State, p: &Pal) -> El {
     let alert = s.scheduled.iter().any(|m| m.needs_check());
     let tint = if alert { p.danger } else { p.accent };
     let label = if s.sched_view { "← Back to chats" } else { "Scheduled" };
-    let mut r = row().key("scheduled").role("button").label(label).help("Space T").w_full().h(44.0).px(14.0).gap(14.0).center_y().radius(10.0)
+    let mut r = row().key("scheduled").role("button").label(label).help(if s.style.is_simple() { "" } else { "Space T" }).w_full().h(44.0).px(14.0).gap(14.0).center_y().radius(10.0)
         .hover_fill(p.hover)
         .child(icons::clock(tint))
         .child(text(label).font(ty::NAME).color(p.text).grow(1.0))
@@ -365,6 +376,30 @@ fn scheduled_row(s: &State, p: &Pal) -> El {
         r = r.child(text(n.to_string()).font(ty::META).color(tint));
     }
     r
+}
+
+/// Turns sensor mode on and off.
+fn sensor_button(s: &State, p: &Pal) -> El {
+    let label = if s.sensor { "Show chats" } else { "Hide chats" };
+    row().key("sensor").role("button").label(label).help(s.style.tip(label, "Space s")).size(32.0, 32.0).radius(16.0).center()
+        .hover_fill(p.hover)
+        .child(icons::eye(if s.sensor { p.accent } else { p.muted }, s.sensor))
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sensor(tx))
+}
+
+/// The Simple style's menu button, shown while the pointer is over its row or bubble. It opens
+/// the right-click menu where it was pressed, and leaves focus where it is.
+fn menu_button(key: String, label: &str, fill: Color, p: &Pal, open: impl Fn(&mut State, PointerPress, &mut Tx) + 'static) -> El {
+    el().key(key).role("button").label(label.to_owned()).size(26.0, 24.0).radius(8.0).center()
+        .fill(fill)
+        .hover_fill(fill.mix(p.text, 0.12))
+        .group_opacity(0.0, 1.0)
+        .child(icons::chevron_down(p.text))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let at = tx.press_point().map(|e| e.window()).unwrap_or(PointerPress { x: 0.0, y: 0.0 });
+            open(s, at, tx);
+        })
+        .focusable(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -399,16 +434,18 @@ fn sched_mark(s: &State, jid: &str) -> Option<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, p: &Pal) -> El {
+fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, simple: bool, p: &Pal) -> El {
     let pic_ready = pic.is_some_and(rune::Image::is_ready);
     let jid = c.jid.clone();
     memo(
         format!("chat/{}", c.jid),
-        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.dark, hidden, sensor, sched)),
+        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.dark, hidden, sensor, sched, simple)),
         || {
             let unread = c.unread > 0 || c.marked_unread;
             let name = format::name(&c.name, sensor);
             let stamp = text(fmt::stamp(c.last_ts)).font(ty::META).color(if unread { p.accent } else { p.faint });
+            // The menu button takes the time's place under the pointer.
+            let stamp = if simple { stamp.group_opacity(1.0, 0.0) } else { stamp };
             let line2 = match (typing, draft) {
                 (Some(who), _) => text(typing_label(who, sensor)).font(ty::PREVIEW).color(p.accent).truncate().grow(1.0),
                 (None, Some(d)) => row().grow(1.0).shrink().gap(4.0).center_y()
@@ -474,6 +511,12 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
                 });
             if cursor {
                 r = r.border(1.5, p.accent.alpha(0.7));
+            }
+            if simple {
+                let jid = c.jid.clone();
+                r = r.hover_group().child(el().pin(None, Some(9.0), Some(8.0), None).child(menu_button(format!("chat-menu/{jid}"), "Chat menu", Color::TRANSPARENT, p, move |s, at, tx| {
+                    crate::menus::chat(s, jid.clone(), pos, at, tx);
+                })));
             }
             r
         },
@@ -563,7 +606,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let field = text_input(&s.draft, ty::MSG)
         .key("composer")
         .label("Message")
-        .placeholder(if typing_mode { "Type a message" } else { "Press i to type" }, p.faint)
+        .placeholder(if typing_mode || s.style.is_simple() { "Type a message" } else { "Press i to type" }, p.faint)
         .color(p.text)
         .caret_color(p.accent)
         .grow(1.0)
@@ -646,7 +689,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .items_end()
         .fill(p.header)
         .child(
-            row().key("attach").role("button").label("Attach files").help("Attach files (Space f)").size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
+            row().key("attach").role("button").label("Attach files").help(s.style.tip("Attach files", "Space f")).size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
                 .hover_fill(p.hover)
                 .child(icons::clip(p.muted))
                 .on_press(|s: &mut State, tx: &mut Tx| s.pick_files(tx)),
@@ -660,7 +703,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .child(if s.scheduling {
             el()
         } else {
-            row().key("schedule").role("button").label("Schedule").help("Schedule (Space t)").size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
+            row().key("schedule").role("button").label("Schedule").help(s.style.tip("Schedule", "Space t")).size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
                 .hover_fill(p.hover)
                 .child(icons::clock(p.muted))
                 .on_press(|s: &mut State, tx: &mut Tx| s.toggle_schedule(tx))
@@ -737,14 +780,19 @@ fn body_text(m: &Msg, meta_w: f32, p: &Pal) -> El {
         }
     }
     let end = r.text.len();
-    rich(r.text, r.spans)
+    let links: Vec<Link> = r.links.into_iter().map(|at| Link::new(at.clone(), &r.text[at])).collect();
+    let body = rich(r.text, r.spans)
         .strikes(r.strikes)
         .font(ty::MSG)
         .color(p.bubble_text)
         // Long links and IDs have nowhere to break: let them break mid-word rather than overflow.
         .wrap_anywhere()
         .selectable(true)
-        .inline(end, InlineBox::new(meta_w + 10.0, 12.0), el())
+        .inline(end, InlineBox::new(meta_w + 10.0, 12.0), el());
+    if links.is_empty() {
+        return body;
+    }
+    links.into_iter().fold(body, El::link).on_link(|s: &mut State, link, tx: &mut Tx| s.open_link(link, tx))
 }
 
 /// "2,4 MB" for a file size.
@@ -798,7 +846,7 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let photo = m.image_path().and_then(|path| s.imgs.get(path)).map(|img| (img, img.is_ready()));
     // The selected message shows, so the keyboard can read through a blurred chat.
     let hidden = !selected && !s.revealed(&format!("msg/{}", m.id));
-    row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, p))
+    row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), p))
 }
 
 /// The quoted message at the top of a reply, with a bar in the sender's colour. Pressing it
@@ -835,11 +883,11 @@ pub fn peek(s: &mut State, key: &str, on: bool) {
     }
 }
 
-fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, p: &Pal) -> El {
+fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, p: &Pal) -> El {
     let ready = photo.is_some_and(|(_, r)| r);
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions), (idx, joined, selected, ready, p.dark, contact, hidden, sensor)),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions), (idx, joined, selected, ready, p.dark, contact, hidden, sensor, simple)),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
             let r = 10.0;
@@ -988,6 +1036,12 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 b = b.border(2.0, p.accent);
             }
             b = b.on_secondary_press(move |s: &mut State, press, tx: &mut Tx| crate::menus::message(s, idx, press, tx));
+            // A call has no actions.
+            if simple && m.kind != "call" {
+                b = b.hover_group().child(el().pin(None, Some(3.0), Some(3.0), None).child(menu_button(format!("msg-menu/{}", m.id), "Message menu", fill, p, move |s, at, tx| {
+                    crate::menus::message(s, idx, at, tx);
+                })));
+            }
             let key = format!("msg/{}", m.id);
             let b = b.on_hover_change(move |s: &mut State, on, _: &mut Tx| peek(s, &key, on));
             let b = if hidden { b.blur(7.0) } else { b };
@@ -1014,6 +1068,7 @@ fn viewer(s: &State, p: &Pal, leading: f32, trailing: f32) -> El {
     } else {
         s.open.as_ref().map(|o| format::name(&o.name, s.sensor)).unwrap_or_default()
     };
+    let hint = |key: &str| if s.style.is_simple() { el() } else { kbd_on(key, Color::WHITE) };
     let mut sheet = col()
         .key("viewer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1026,19 +1081,19 @@ fn viewer(s: &State, p: &Pal, leading: f32, trailing: f32) -> El {
                 .child(
                     row().key("viewer-prev").role("button").label("Previous photo").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y()
                         .hover_fill(Color::srgba(0xffffff1a)).no_window_drag()
-                        .child(text("‹").font(ty::NAME).color(Color::WHITE)).child(kbd_on("h", Color::WHITE))
+                        .child(text("‹").font(ty::NAME).color(Color::WHITE)).child(hint("h"))
                         .on_press(|s: &mut State| s.step_photo(-1)),
                 )
                 .child(
                     row().key("viewer-next").role("button").label("Next photo").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y()
                         .hover_fill(Color::srgba(0xffffff1a)).no_window_drag()
-                        .child(text("›").font(ty::NAME).color(Color::WHITE)).child(kbd_on("l", Color::WHITE))
+                        .child(text("›").font(ty::NAME).color(Color::WHITE)).child(hint("l"))
                         .on_press(|s: &mut State| s.step_photo(1)),
                 )
                 .child(
                     row().key("viewer-close").role("button").label("Tutup").h(30.0).px(10.0).gap(8.0).radius(15.0).center_y()
                         .fill(Color::srgba(0xffffff14)).hover_fill(Color::srgba(0xffffff26)).no_window_drag()
-                        .child(text("Tutup").font(ty::SMALL).color(Color::WHITE)).child(kbd_on("q", Color::WHITE))
+                        .child(text("Tutup").font(ty::SMALL).color(Color::WHITE)).child(hint("q"))
                         .on_press(|s: &mut State| s.viewer = None),
                 ),
         )

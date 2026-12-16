@@ -17,7 +17,8 @@ pub struct Rich {
     pub text: String,
     pub spans: Vec<Span>,
     pub strikes: Vec<(usize, usize, Option<Color>)>,
-    pub links: Vec<String>,
+    /// Where the links are in `text`.
+    pub links: Vec<std::ops::Range<usize>>,
 }
 
 pub struct Colors {
@@ -62,7 +63,7 @@ pub fn parse(src: &str, colors: &Colors) -> Rich {
             }
             if st.link {
                 span = span.color(colors.link).underline(colors.link);
-                out.links.push(chunk.clone());
+                out.links.push(a..b);
             }
             out.spans.push(span);
         }
@@ -72,6 +73,12 @@ pub fn parse(src: &str, colors: &Colors) -> Rich {
         out.text.push_str(&chunk);
     }
     out
+}
+
+/// The links in a message, in order.
+pub fn links(src: &str) -> Vec<String> {
+    let r = parse(src, &Colors { link: Color::BLACK, code_bg: Color::BLACK });
+    r.links.into_iter().map(|at| r.text[at].to_owned()).collect()
 }
 
 fn is_word(c: Option<char>) -> bool {
@@ -231,7 +238,8 @@ mod tests {
     #[test]
     fn finds_links() {
         let r = run("see https://example.com/a, ok");
-        assert_eq!(r.links, vec!["https://example.com/a"]);
+        assert_eq!(r.links, vec![4..25]);
+        assert_eq!(links("*see* https://a.id, www.b.id"), ["https://a.id", "www.b.id"]);
         assert_eq!(r.text, "see https://example.com/a, ok");
     }
 

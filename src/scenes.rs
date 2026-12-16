@@ -22,10 +22,33 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("scheduled-chats", scheduled_chats),
     ("drafted", drafted),
     ("attached", attached),
+    ("simple", simple),
+    ("simple-chats", simple_chats),
+    ("simple-help", simple_help),
 ];
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The open chat in the Simple keyboard style.
+fn simple(s: &mut State) {
+    chat(s);
+    s.style = crate::simple::Style::Simple;
+    s.attachments.clear();
+    s.reply = None;
+    s.draft.clear();
+    s.msel = None;
+}
+
+fn simple_chats(s: &mut State) {
+    chats(s);
+    s.style = crate::simple::Style::Simple;
+}
+
+fn simple_help(s: &mut State) {
+    simple(s);
+    s.dialog = Some(Dialog::Help);
 }
 
 /// Files waiting to be sent: those in `KEELY_SCENE_FILES`, as a `PATH`-like list.

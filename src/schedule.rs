@@ -357,7 +357,7 @@ impl State {
             return;
         }
         if more {
-            self.notify("A scheduled message was missed (Space T)", tx);
+            self.notify(self.style.tip("A scheduled message was missed", "Space T"), tx);
         } else if sent {
             self.notify("Scheduled message sent", tx);
         }

@@ -1,16 +1,16 @@
-//! Right-click menus, with only what applies to what was clicked.
+//! Menus of a message or a chat, on right-click and from the row's menu button, with only what applies to what was clicked.
 
 use rune::{PointerPress, PopupItem, PopupMenu, Tx};
 
 use crate::State;
 use crate::actions::ChatAct;
-use crate::format::{self, Colors};
+use crate::format;
 
 pub fn message(s: &mut State, idx: usize, press: PointerPress, tx: &mut Tx) {
     let Some(m) = s.messages.get(idx) else { return };
     s.msel = Some(idx);
     let revoked = m.is_event();
-    let links = format::parse(&m.text, &Colors { link: rune::Color::BLACK, code_bg: rune::Color::BLACK }).links;
+    let links = format::links(&m.text);
     let mut menu = PopupMenu::new();
     if !revoked {
         menu = menu.item(PopupItem::new("reply", "Reply"));
@@ -90,6 +90,9 @@ pub fn chat(s: &State, jid: String, pos: usize, press: PointerPress, tx: &mut Tx
     if phone.is_some() {
         menu = menu.item(PopupItem::new("copy-phone", "Copy number"));
     }
+    if s.is_open(&jid) {
+        menu = menu.item(PopupItem::new("close", "Close chat"));
+    }
     menu = menu.separator().item(PopupItem::new("clear", "Clear chat…"));
     // WhatsApp deletes a group chat only after leaving the group.
     if !crate::ui::is_group(&jid) {
@@ -106,6 +109,7 @@ pub fn chat(s: &State, jid: String, pos: usize, press: PointerPress, tx: &mut Tx
                 s.notify("Number copied", tx);
             }
         }
+        Some("close") => s.close_chat(tx),
         Some("clear") => s.ask_chat(ChatAct::Clear, jid, name, tx),
         Some("delete") => s.ask_chat(ChatAct::Delete, jid, name, tx),
         _ => {}

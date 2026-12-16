@@ -1,9 +1,10 @@
-//! Vim-style keys. Normal mode moves around the chat list and the open chat; Insert mode types
+//! Keys in both styles. The Simple style acts on what `simple` decides. Vim's Normal mode moves around the chat list and the open chat; Insert mode types
 //! into the search field or the composer. Every key passes through `capture` first.
 
 use rune::{Key, KeyEvent, Tx};
 
 use crate::actions::ChatAct;
+use crate::simple::{self, Act, Back, Field};
 use crate::{Conn, Dialog, Mode, Pane, State};
 
 /// What the help sheet lists, grouped, as (keys, what it does).
@@ -43,6 +44,24 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     ("Photo", &[
         ("h  l", "Previous / next"),
         ("q  Esc", "Close"),
+    ]),
+];
+
+/// What the help sheet lists in the Simple style.
+pub const SIMPLE_SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    ("Chat", &[
+        ("Enter", "Send"),
+        ("⇧Enter", "New line"),
+        ("@", "Mention"),
+        ("Esc", "Cancel / close"),
+    ]),
+    ("List", &[
+        ("↑  ↓", "Up / down"),
+        ("Enter", "Open"),
+    ]),
+    ("Photo", &[
+        ("←  →", "Previous / next"),
+        ("Esc", "Close"),
     ]),
 ];
 
@@ -90,6 +109,9 @@ pub fn capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.style.is_simple() {
+        return simple(s, ev, tx);
+    }
     if s.viewer.is_some() {
         return viewer(s, ev, tx);
     }
@@ -100,6 +122,86 @@ pub fn capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return insert(s, ev, tx);
     }
     normal(s, ev, tx)
+}
+
+/// The Simple style: carries out what `simple::decide` says.
+fn simple(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.viewer.is_some() {
+        match ev.key {
+            Key::Escape => {
+                s.viewer = None;
+                s.rest(Pane::Chat, tx);
+            }
+            Key::Left => s.step_photo(-1),
+            Key::Right => s.step_photo(1),
+            _ => return false,
+        }
+        return true;
+    }
+    if s.dialog.is_some() {
+        return false;
+    }
+    let field = match tx.focused() {
+        Some("search") => Some(Field::Search),
+        Some("composer") => Some(Field::Composer),
+        Some("when") => Some(Field::When),
+        _ => None,
+    };
+    if field == Some(Field::Composer) && tag_picker(s, ev) {
+        return true;
+    }
+    let ctx = simple::Ctx {
+        field,
+        control: field.is_none() && tx.focused().is_some(),
+        in_chat: s.pane == Pane::Chat,
+        chat_open: s.open.is_some(),
+        forwarding: s.picking.is_some(),
+        searching: !s.search.text.is_empty(),
+        composing: s.scheduling || !s.attachments.is_empty() || s.editing.is_some() || s.forward.is_some() || s.reply.is_some(),
+        in_view: s.sched_view || s.archived_view,
+    };
+    match simple::decide(&ctx, ev) {
+        Act::Pass => return false,
+        Act::Type(Field::Search, text) => {
+            s.insert_search(tx);
+            s.search.insert(&text);
+            s.cursor = 0;
+        }
+        Act::Type(_, text) => {
+            s.insert_composer(tx);
+            s.draft.insert(&text);
+            s.mention_off = false;
+        }
+        Act::Move(n) => motion(s, n, tx),
+        Act::Open => activate(s, tx),
+        Act::Back(b) => go_back(s, b, tx),
+    }
+    true
+}
+
+fn go_back(s: &mut State, b: Back, tx: &mut Tx) {
+    match b {
+        Back::Schedule => {
+            s.close_schedule();
+            s.insert_composer(tx);
+        }
+        Back::Forward => {
+            s.cancel_pick();
+            s.rest(Pane::Chat, tx);
+        }
+        Back::ClearSearch => {
+            s.search.clear();
+            s.cursor = 0;
+        }
+        Back::LeaveSearch => s.rest(Pane::Chat, tx),
+        Back::Compose => {
+            s.cancel_compose();
+        }
+        Back::View if s.sched_view => s.toggle_sched_view(),
+        Back::View => s.toggle_archived_view(),
+        Back::Chat => s.close_chat(tx),
+        Back::Nothing => {}
+    }
 }
 
 /// Keys in a sheet. Fields type freely; Escape closes any sheet through its `on_escape`.

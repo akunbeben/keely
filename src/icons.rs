@@ -17,6 +17,21 @@ pub fn plus(color: Color) -> El {
     icon("M12 5v14M5 12h14", 18.0, 2.2, color)
 }
 
+pub fn chevron_down(color: Color) -> El {
+    icon("M6 9.5l6 6l6-6", 16.0, 2.2, color)
+}
+
+pub fn help(color: Color) -> El {
+    icon("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18M9.6 9.6a2.5 2.5 0 1 1 3.6 2.3c-.8.4-1.2.9-1.2 1.8M12 16.8v.1", 18.0, 1.8, color)
+}
+
+/// The sensor button: an eye, struck through while text is hidden.
+pub fn eye(color: Color, hidden: bool) -> El {
+    let eye = "M2.5 12c2.2-4 5.5-6.2 9.5-6.2s7.3 2.2 9.5 6.2c-2.2 4-5.5 6.2-9.5 6.2s-7.3-2.2-9.5-6.2M12 9.2a2.8 2.8 0 1 1 0 5.6a2.8 2.8 0 1 1 0-5.6";
+    let d = if hidden { format!("{eye}M4 20L20 4") } else { eye.to_owned() };
+    icon(&d, 19.0, 1.8, color)
+}
+
 pub fn send(color: Color) -> El {
     canvas(Shape::new().view_box(24.0, 24.0).fill_svg("M3.4 20.4l17.45-7.48a1 1 0 0 0 0-1.84L3.4 3.6a.99.99 0 0 0-1.39.91L2 9.12c0 .5.37.93.87.99L17 12L2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91z", color))
         .size(20.0, 20.0)
