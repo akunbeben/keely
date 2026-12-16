@@ -155,16 +155,19 @@ var mcpTools = []mcpTool{
 		Description: "Schedule a message that Keely sends at the given time, if it is open and online then. It shows in the app's scheduled list. Use only when the user asked for a scheduled message. Needs Keely running.",
 		InputSchema: obj([]string{"jid", "at"}, map[string]any{
 			"jid":      jidProp,
-			"text":     prop("string", "The message text. In a group, @Name tags the member with that exact name; the result lists who is tagged. Optional with files."),
+			"text":     prop("string", "The message text. In a group, @Name tags the member with that exact name; the result lists who is tagged. Optional with files or forward."),
 			"at":       prop("string", "When to send, RFC 3339 with an offset, such as 2026-12-16T08:00:00+07:00. Must be in the future."),
 			"reply_to": replyProp,
 			"files":    filesProp,
+			"forward": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"jid", "id"},
+				"description": "Forward this message. Any text follows right after it, as a reply that quotes it. It goes as it is now, even if the original changes or is deleted. Takes no files or reply_to.",
+				"properties":  map[string]any{"jid": prop("string", "The chat that holds the message."), "id": prop("string", "The message's id, from read_messages.")}},
 		}),
 		Annotations: writes(false, true),
 	},
 	{
 		Name:        "update_scheduled",
-		Description: "Change a scheduled message's text, time or both. What you leave out stays, with its files and reply. A missed or failed message waits again at its new time. Use only when the user asked for the change. Needs Keely running.",
+		Description: "Change a scheduled message's text, time or both. What you leave out stays, with its files, its reply or what it forwards. A missed or failed message waits again at its new time. Use only when the user asked for the change. Needs Keely running.",
 		InputSchema: obj([]string{"id", "rev"}, map[string]any{
 			"id":   schedIDProp,
 			"rev":  schedRevProp,

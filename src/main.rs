@@ -49,8 +49,6 @@ pub enum Dialog {
     Confirm(actions::Confirm),
     /// Delete message `idx`; `everyone` when it can still be deleted for everyone.
     DeleteMsg { idx: usize, everyone: bool },
-    /// Pick a chat to forward message `id` of chat `from` to.
-    Forward { from: String, id: String },
 }
 
 /// Vim modes: Normal moves around, Insert types into the focused field.
@@ -123,6 +121,10 @@ pub struct State {
     pub downloading: std::collections::HashSet<String>,
     /// The message the draft replies to.
     pub reply: Option<String>,
+    /// The message the draft forwards.
+    pub forward: Option<composer::Forward>,
+    /// A message to forward, until a chat is opened for it.
+    pub picking: Option<composer::Forward>,
     /// The message the draft edits.
     pub editing: Option<String>,
     /// The list shows archived chats instead of the others.
@@ -132,7 +134,6 @@ pub struct State {
     pub sensor: bool,
     /// The message or chat the pointer is over, shown unblurred in sensor mode.
     pub peek: Option<String>,
-    pub fwd_query: TextEdit,
     /// Members of the groups opened this run, for tagging.
     pub members: HashMap<String, Vec<Member>>,
     /// People tagged in the draft.
@@ -141,7 +142,6 @@ pub struct State {
     pub mention_cursor: usize,
     /// Escape closed the tag picker until the draft changes.
     pub mention_off: bool,
-    pub fwd_cursor: usize,
     /// Messages waiting to be sent later, from every chat, soonest first.
     pub scheduled: Vec<Scheduled>,
     /// The time picker is open above the composer: Enter schedules the draft instead of sending.
@@ -192,18 +192,18 @@ impl Default for State {
             drafts: HashMap::new(),
             dialog: None,
             reply: None,
+            forward: None,
+            picking: None,
             attachments: Vec::new(),
             downloading: std::collections::HashSet::new(),
             editing: None,
             archived_view: false,
             sensor: false,
             peek: None,
-            fwd_query: TextEdit::default(),
             members: HashMap::new(),
             tagged: Vec::new(),
             mention_cursor: 0,
             mention_off: false,
-            fwd_cursor: 0,
             scheduled: Vec::new(),
             scheduling: false,
             sched_edit: None,
@@ -304,7 +304,8 @@ impl State {
         if let Some(p) = self.visible().iter().position(|&i| self.is_open(&self.chats[i].jid)) {
             self.cursor = p;
         }
-        if insert {
+        let picked = self.attach_forward(tx);
+        if insert || picked {
             self.insert_composer(tx);
         } else {
             self.normal(Pane::Chat, tx);
@@ -537,6 +538,10 @@ impl State {
         if self.open.is_none() {
             return;
         }
+        if self.forward.is_some() {
+            self.notify("Send the forward first", tx);
+            return;
+        }
         for f in files.iter().filter(|f| f.is_file()) {
             if !self.attachments.contains(f) {
                 self.attachments.push(f.clone());
@@ -684,6 +689,16 @@ impl State {
     pub fn send_draft(&mut self, tx: &mut Tx) {
         let text = self.draft.text.trim().to_owned();
         let Some(open) = &self.open else { return };
+        if let Some(f) = self.forward.clone() {
+            if !matches!(self.conn, Conn::Ready) {
+                self.notify("Not connected. Messages can't be sent yet.", tx);
+                return;
+            }
+            self.send(Command::Forward { jid: open.jid.clone(), from: f.from, id: f.id, text });
+            self.take_composer();
+            tx.scroll_to_bottom("messages");
+            return;
+        }
         if !self.attachments.is_empty() {
             if !matches!(self.conn, Conn::Ready) {
                 self.notify("Not connected. Files can't be sent yet.", tx);
@@ -765,6 +780,7 @@ impl State {
         self.imgs.clear();
         self.viewer = None;
         self.take_composer();
+        self.picking = None;
         self.drafts.clear();
         self.scheduled.clear();
         self.scheduling = false;
@@ -1023,6 +1039,44 @@ mod tests {
             assert!(s.draft.text.is_empty() && s.attachments.is_empty() && s.reply.is_none(), "a file followed to another chat");
             s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
             assert_eq!((s.draft.text.as_str(), s.attachments.len(), s.reply.as_deref()), ("buat budi", 1, Some("m1")));
+        });
+    }
+
+    #[test]
+    fn a_forward_goes_through_the_composer() {
+        let (budi, ana) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        let mut rt = app();
+        rt.update(|s, tx| {
+            s.chats = vec![Chat { jid: ana.into(), name: "Ana".into(), ..Default::default() }];
+            s.open_chat(budi.into(), "Budi".into(), false, tx);
+            s.messages = vec![long("m1")];
+            s.start_forward(0, tx);
+            assert!(s.dialog.is_none() && s.picking.is_some());
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click(&format!("chat/{ana}"));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            assert!(s.is_open(ana) && s.picking.is_none());
+            assert!(s.forward.as_ref().is_some_and(|f| f.from == budi && f.id == "m1"));
+            // It waits in its chat like any draft, and takes no files.
+            s.add_files(&["/etc/hosts".into()], tx);
+            assert!(s.attachments.is_empty());
+            s.open_chat(budi.into(), "Budi".into(), false, tx);
+            assert!(s.forward.is_none());
+            s.open_chat(ana.into(), "Ana".into(), true, tx);
+            assert!(s.forward.is_some());
+            // The composer's own picker schedules it, with or without text.
+            s.ask_schedule(tx);
+            s.when.replace_text("2h");
+            s.schedule_draft(tx);
+            assert!(s.forward.is_none() && !s.scheduling);
+            // Editing a scheduled one shows what it forwards; the rest edits as usual.
+            s.scheduled = vec![Scheduled { id: "s1".into(), jid: ana.into(), forward: Some(long("m1")), text: "lama".into(), state: "waiting".into(), ..Default::default() }];
+            s.sched_edit("s1", tx);
+            assert!(s.forward.is_some() && s.draft.text == "lama");
+            s.apply(Event::Scheduled { items: Vec::new() }, tx);
+            assert!(s.forward.is_none() && s.draft.text == "lama", "the text outlives the schedule");
         });
     }
 

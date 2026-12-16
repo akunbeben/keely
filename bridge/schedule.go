@@ -27,8 +27,14 @@ import (
 func (s *Store) AddScheduled(ctx context.Context, m Scheduled) error {
 	mentions, _ := json.Marshal(m.Mentions)
 	files, _ := json.Marshal(m.Files)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO scheduled (id, chat, text, reply, mentions, files, at, state, part, msg_id, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.JID, m.Text, m.Reply, string(mentions), string(files), m.At, m.State, m.Part, m.MsgID, m.Rev)
+	var forward, media []byte
+	if m.Forward != nil {
+		forward, _ = json.Marshal(m.Forward)
+		media = m.Forward.Media
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO scheduled (id, chat, text, reply, mentions, files, at, state, part, msg_id, rev, forward, forward_media)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.JID, m.Text, m.Reply, string(mentions), string(files), m.At, m.State, m.Part, m.MsgID, m.Rev, string(forward), media)
 	return err
 }
 
@@ -59,14 +65,19 @@ func (s *Store) DeleteScheduled(ctx context.Context, m Scheduled) (bool, error) 
 	return n == 1, nil
 }
 
-const schedCols = `id, chat, text, reply, mentions, files, at, state, msg_id, part, rev`
+const schedCols = `id, chat, text, reply, mentions, files, at, state, msg_id, part, rev, forward, forward_media`
 
 func scanScheduled(row interface{ Scan(...any) error }) (Scheduled, error) {
 	var m Scheduled
-	var mentions, files string
-	err := row.Scan(&m.ID, &m.JID, &m.Text, &m.Reply, &mentions, &files, &m.At, &m.State, &m.MsgID, &m.Part, &m.Rev)
+	var mentions, files, forward string
+	var media []byte
+	err := row.Scan(&m.ID, &m.JID, &m.Text, &m.Reply, &mentions, &files, &m.At, &m.State, &m.MsgID, &m.Part, &m.Rev, &forward, &media)
 	_ = json.Unmarshal([]byte(mentions), &m.Mentions)
 	_ = json.Unmarshal([]byte(files), &m.Files)
+	if err == nil && forward != "" {
+		m.Forward = &Msg{Media: media}
+		err = json.Unmarshal([]byte(forward), m.Forward)
+	}
 	return m, err
 }
 
@@ -325,14 +336,13 @@ func (b *Bridge) sendScheduled(cli *whatsmeow.Client, m Scheduled) {
 		if !save(m.Sending(id)) {
 			return
 		}
-		file, text, reply, tags := m.Piece(m.Part)
-		if file == "" {
-			out := b.compose(core.Draft{ID: id, Chat: m.JID, Text: text, Tags: tags}, reply)
-			if err = b.showOutgoing(m.JID, &out.Msg); err == nil {
-				err = b.deliver(cli, jid, id, textProto(out))
-			}
-		} else {
-			err = b.sendFileAs(cli, jid, file, text, reply, tags, id)
+		switch p := m.Next(); {
+		case p.Forward != nil:
+			err = b.forwardAs(cli, jid, *p.Forward, id)
+		case p.File != "":
+			err = b.sendFileAs(cli, jid, p.File, p.Text, p.Reply, p.Tags, id)
+		default:
+			err = b.sendTextAs(cli, jid, p.Text, p.Reply, p.Tags, id)
 		}
 		if err != nil {
 			b.finishScheduled(m.Failed())
@@ -384,7 +394,7 @@ func (b *Bridge) scheduleChanged() {
 	b.wakeSchedule()
 }
 
-// scheduleCmd runs the UI's schedule, schedule_update, schedule_send and schedule_cancel
+// scheduleCmd runs the UI's schedule, schedule_forward, schedule_update, schedule_send and schedule_cancel
 // commands. Cancel with `on` keeps the files: they went back into the draft.
 func (b *Bridge) scheduleCmd(c command) {
 	to := Scheduled{JID: c.JID, Text: c.Text, Reply: c.Reply, Mentions: c.Mentions, Files: c.Files, At: c.At}
@@ -392,7 +402,20 @@ func (b *Bridge) scheduleCmd(c command) {
 	switch c.C {
 	case "schedule":
 		_, err = b.addScheduled(to)
+	case "schedule_forward":
+		to = Scheduled{JID: c.JID, At: c.At}
+		if to.Forward, err = b.forwardable(c.From, c.ID); err == nil {
+			if to.Text, to.Mentions, _, err = b.tagText(c.JID, c.Text); err == nil {
+				_, err = b.addScheduled(to)
+			}
+		}
 	case "schedule_update":
+		// A forward's text comes from a field that knows no members.
+		if m, gerr := b.store.GetScheduled(b.ctx, c.ID); gerr == nil && m != nil && m.Forward != nil {
+			if to.Text, to.Mentions, _, err = b.tagText(c.JID, c.Text); err != nil {
+				break
+			}
+		}
 		kept := false
 		_, err = b.changeScheduled(c.ID, func(m Scheduled) (Scheduled, error) {
 			next, err := m.Rewrite(to)

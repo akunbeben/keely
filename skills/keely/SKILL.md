@@ -78,6 +78,7 @@ In a group, `@Name` becomes a real tag when the user sends the draft. Use the na
 - If the user gave the chat, the text and the time, schedule it. If you wrote the text or had to assume any of them, show all three and ask first.
 - Afterwards, report the chat, the text and the exact time. Mention that Keely must be open and online then.
 - In a group, `@Name` becomes a real tag. Use the name exactly as `list_members` gives it. The result lists who is tagged. If someone is missing, fix the name with `update_scheduled`.
+- To forward a message at a time, pass `forward` with its chat's `jid` and its `id`. Any `text` follows right after, as a reply that quotes the forward. Check both chats with the user: a forward shows one person's words to another.
 
 ## Change or cancel a scheduled message
 
@@ -88,7 +89,7 @@ In a group, `@Name` becomes a real tag when the user sends the draft. Use the na
 - If the call says the message changed, read `list_scheduled` again. The user may have edited it: check that the change still makes sense.
 - A `missed` message didn't go, because Keely was closed or offline at its time. Ask before you give it a new time.
 - An `unknown` message may have been sent. Don't schedule it again. Ask the user to check the chat and settle it in Keely.
-- Files and the reply can't be changed. Cancel the message and schedule a new one, if the user agrees.
+- Files, the reply and what a forward forwards can't be changed. Cancel the message and schedule a new one, if the user agrees.
 
 ## Organize chats
 

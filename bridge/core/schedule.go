@@ -26,7 +26,8 @@ const (
 const SchedGrace = 10 * time.Minute
 
 // Scheduled is a message to send later: its files, the first carrying the text as caption, or
-// the text alone.
+// the text alone. Or it forwards a message, as that one was when it was scheduled, and then
+// sends its text, if any, as a reply that quotes the forward.
 type Scheduled struct {
 	ID       string   `json:"id"`
 	JID      string   `json:"jid"`
@@ -34,6 +35,7 @@ type Scheduled struct {
 	Reply    string   `json:"reply,omitempty"`
 	Mentions []Member `json:"mentions,omitempty"`
 	Files    []string `json:"files,omitempty"`
+	Forward  *Msg     `json:"forward,omitempty"`
 	At       int64    `json:"at"`
 	State    string   `json:"state"`
 	Part     int      `json:"-"` // parts already sent, so a retry never repeats one
@@ -43,6 +45,7 @@ type Scheduled struct {
 
 var (
 	ErrEmpty     = errors.New("the message is empty")
+	ErrForward   = errors.New("a forward takes only a text")
 	ErrPast      = errors.New("the time has passed")
 	ErrSending   = errors.New("the message is being sent")
 	ErrMaybeSent = errors.New("the message may have been sent")
@@ -51,7 +54,12 @@ var (
 )
 
 // Parts is how many messages it sends.
-func (m Scheduled) Parts() int { return max(len(m.Files), 1) }
+func (m Scheduled) Parts() int {
+	if m.Forward != nil && m.Text != "" {
+		return 2
+	}
+	return max(len(m.Files), 1)
+}
 
 // Done reports that every part went.
 func (m Scheduled) Done() bool { return m.Part >= m.Parts() }
@@ -59,7 +67,14 @@ func (m Scheduled) Done() bool { return m.Part >= m.Parts() }
 // NewScheduled checks a message before it is queued.
 func NewScheduled(m Scheduled) (Scheduled, error) {
 	m.Text = strings.TrimSpace(m.Text)
-	if m.Text == "" && len(m.Files) == 0 {
+	switch {
+	case m.Forward != nil && (len(m.Files) > 0 || m.Reply != ""):
+		return m, ErrForward
+	case m.Forward != nil:
+		if err := m.Forward.ForwardError(); err != nil {
+			return m, err
+		}
+	case m.Text == "" && len(m.Files) == 0:
 		return m, ErrEmpty
 	}
 	m.State, m.Part, m.MsgID, m.Rev = SchedWaiting, 0, "", 0
@@ -67,7 +82,8 @@ func NewScheduled(m Scheduled) (Scheduled, error) {
 }
 
 // Rewrite is the user's edit: everything but the chat may change, until a part goes. The user
-// sees the message's state, so one that may have been sent is theirs to queue again.
+// sees the message's state, so one that may have been sent is theirs to queue again. What a
+// forward forwards stays.
 func (m Scheduled) Rewrite(to Scheduled) (Scheduled, error) {
 	if m.State == SchedSending {
 		return m, ErrSending
@@ -75,6 +91,7 @@ func (m Scheduled) Rewrite(to Scheduled) (Scheduled, error) {
 	if m.Part > 0 {
 		return m, ErrPartSent
 	}
+	to.Forward = m.Forward
 	next, err := NewScheduled(to)
 	next.ID, next.JID, next.Rev = m.ID, m.JID, m.Rev
 	return next, err
@@ -163,8 +180,15 @@ func (m Scheduled) Tick(now time.Time, online bool) (next Scheduled, changed boo
 // Sending records the part about to go, as message `id`.
 func (m Scheduled) Sending(id string) Scheduled { m.MsgID = id; return m }
 
-// Sent records that the part in flight went.
-func (m Scheduled) Sent() Scheduled { m.Part++; m.MsgID = ""; return m }
+// Sent records that the part in flight went. A forward's text replies to it.
+func (m Scheduled) Sent() Scheduled {
+	if m.Forward != nil && m.Part == 0 {
+		m.Reply = m.MsgID
+	}
+	m.Part++
+	m.MsgID = ""
+	return m
+}
 
 // Failed records that the part in flight didn't go.
 func (m Scheduled) Failed() Scheduled { m.State, m.MsgID = SchedFailed, ""; return m }
@@ -185,14 +209,26 @@ func (m Scheduled) Recover(took bool) Scheduled {
 	return m
 }
 
-// Piece is what part `i` sends: its file, "" for none, and the text, reply and tags, which go
-// with the first part.
-func (m Scheduled) Piece(i int) (file, text, reply string, tags []Member) {
-	if i < len(m.Files) {
-		file = m.Files[i]
+// Piece is one message of a scheduled one. Its zero fields send nothing.
+type Piece struct {
+	Forward     *Msg
+	File        string
+	Text, Reply string
+	Tags        []Member
+}
+
+// Next is the part to send now. Text, reply and tags go with the first file. The text of a
+// forward follows it, as a reply that quotes it.
+func (m Scheduled) Next() Piece {
+	if m.Forward != nil && m.Part == 0 {
+		return Piece{Forward: m.Forward}
 	}
-	if i == 0 {
-		text, reply, tags = m.Text, m.Reply, slices.Clone(m.Mentions)
+	var p Piece
+	if m.Part < len(m.Files) {
+		p.File = m.Files[m.Part]
 	}
-	return
+	if m.Part == 0 || m.Forward != nil {
+		p.Text, p.Reply, p.Tags = m.Text, m.Reply, slices.Clone(m.Mentions)
+	}
+	return p
 }

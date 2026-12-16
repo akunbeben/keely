@@ -56,6 +56,7 @@ impl State {
             self.draft.clear();
         }
         self.reply = Some(m.id.clone());
+        self.forward = None;
         self.msel = Some(idx);
         self.insert_composer(tx);
     }
@@ -68,6 +69,7 @@ impl State {
         let m = &self.messages[idx];
         self.editing = Some(m.id.clone());
         self.reply = None;
+        self.forward = None;
         let text = m.text.clone();
         let end = text.len();
         self.draft.replace_text(text);
@@ -101,7 +103,7 @@ impl State {
             self.draft.clear();
             return true;
         }
-        self.reply.take().is_some()
+        self.forward.take().is_some() || self.reply.take().is_some()
     }
 
     pub fn ask_delete_msg(&mut self, idx: usize, tx: &mut Tx) {
@@ -121,38 +123,39 @@ impl State {
         self.close_dialog(tx);
     }
 
+    /// Holds message `idx` to forward; the next chat opened takes it.
     pub fn start_forward(&mut self, idx: usize, tx: &mut Tx) {
         let (Some(from), Some(m)) = (self.open_jid(), self.messages.get(idx)) else { return };
         if m.is_event() {
             return;
         }
-        let id = m.id.clone();
+        self.picking = Some(crate::composer::Forward { from, id: m.id.clone(), line: m.line() });
         self.msel = Some(idx);
-        self.fwd_query.clear();
-        self.fwd_cursor = 0;
-        self.show_dialog(Dialog::Forward { from, id }, tx);
-        tx.focus("fwd-query", false);
+        self.search.clear();
+        self.cursor = 0;
+        self.insert_search(tx);
     }
 
-    /// Chats the forward picker lists for its query.
-    pub fn fwd_visible(&self) -> Vec<usize> {
-        let q = self.fwd_query.text.trim().to_lowercase();
-        self.chats
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| q.is_empty() || c.name.to_lowercase().contains(&q) || c.jid.contains(&q))
-            .map(|(i, _)| i)
-            .collect()
+    /// Drops the message waiting for a chat. Whether there was one.
+    pub fn cancel_pick(&mut self) -> bool {
+        let had = self.picking.take().is_some();
+        if had {
+            self.search.clear();
+        }
+        had
     }
 
-    pub fn forward_pick(&mut self, tx: &mut Tx) {
-        let Some(Dialog::Forward { from, id }) = &self.dialog else { return };
-        let Some(&ci) = self.fwd_visible().get(self.fwd_cursor) else { return };
-        let to = &self.chats[ci];
-        let name = crate::format::name(&to.name, self.sensor);
-        self.send(Command::Forward { jid: to.jid.clone(), from: from.clone(), id: id.clone() });
-        self.close_dialog(tx);
-        self.notify(format!("Forwarded to {name}"), tx);
+    /// Puts the message waiting for a chat in the open chat's composer. Whether it did.
+    pub fn attach_forward(&mut self, tx: &mut Tx) -> bool {
+        let Some(f) = self.picking.take() else { return false };
+        self.search.clear();
+        if !self.attachments.is_empty() || self.editing.is_some() || self.scheduling {
+            self.notify("Finish the message here first", tx);
+            return false;
+        }
+        self.reply = None;
+        self.forward = Some(f);
+        true
     }
 
     pub fn toggle_pin(&mut self, jid: &str) {

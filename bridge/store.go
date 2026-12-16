@@ -80,6 +80,9 @@ var migrations = []string{
 	`ALTER TABLE messages ADD COLUMN mention_jids TEXT NOT NULL DEFAULT ''`,
 	// Counts a scheduled message's edits, so an agent never changes a version it hasn't seen.
 	`ALTER TABLE scheduled ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`,
+	// A message to forward, as it was when scheduled. Never changes.
+	`ALTER TABLE scheduled ADD COLUMN forward TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE scheduled ADD COLUMN forward_media BLOB`,
 	// When an agent started the chat: it shows in the list before its first message.
 	`ALTER TABLE chats ADD COLUMN started INTEGER NOT NULL DEFAULT 0`,
 }

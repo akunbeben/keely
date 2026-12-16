@@ -198,8 +198,51 @@ func TestAgentScheduledStates(t *testing.T) {
 	if _, err := call(t, b, "update_scheduled", map[string]any{"id": "half", "rev": 0, "at": inOneHour()}); err == nil {
 		t.Fatal("changed a message that partly went")
 	}
-	if res, err := call(t, b, "cancel_scheduled", map[string]any{"id": "half", "rev": 0}); err != nil || !strings.Contains(string(res), "1 of its 2 files") {
+	if res, err := call(t, b, "cancel_scheduled", map[string]any{"id": "half", "rev": 0}); err != nil || !strings.Contains(string(res), "1 of its 2 parts") {
 		t.Fatalf("%s %v", res, err)
+	}
+}
+
+// A scheduled forward keeps the message as it was, whatever happens to the original.
+func TestAgentScheduleForward(t *testing.T) {
+	b, _ := agentBridge(t)
+	img, _ := proto.Marshal(&waE2E.ImageMessage{Caption: proto.String("invoice bulan ini"), DirectPath: proto.String("/x")})
+	_ = b.store.SetMedia(b.ctx, group, "g1", img)
+	args := func(jid, id string) map[string]any {
+		return map[string]any{"jid": budi, "at": inOneHour(), "forward": map[string]any{"jid": jid, "id": id}}
+	}
+	s := scheduleOne(t, b, args(group, "g1"))
+	if s.Forwards != "[photo] invoice bulan ini" || s.Text != "" {
+		t.Fatalf("%+v", s)
+	}
+	_, _ = b.store.DeleteMsg(b.ctx, group, "g1")
+	m, _ := b.store.GetScheduled(b.ctx, s.ID)
+	if m.Forward == nil || m.Forward.Text != "invoice bulan ini" {
+		t.Fatalf("stored: %+v", m)
+	}
+	msg, err := forwardProto(*m.Forward)
+	if im := msg.GetImageMessage(); err != nil || im.GetDirectPath() != "/x" || !im.GetContextInfo().GetIsForwarded() {
+		t.Fatalf("proto: %+v %v", msg, err)
+	}
+	if _, err := call(t, b, "update_scheduled", map[string]any{"id": s.ID, "rev": s.Rev, "text": "cek ini", "at": inOneHour()}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ = b.store.GetScheduled(b.ctx, s.ID); m.Forward == nil || len(m.Forward.Media) == 0 || m.Text != "cek ini" || m.Parts() != 2 {
+		t.Fatalf("after the edit: %+v", m)
+	}
+	with := args(budi, "b2")
+	with["reply_to"] = "b1"
+	for name, bad := range map[string]map[string]any{"gone": args(group, "g1"), "wrong chat": args(ibu, "b2"), "with a reply": with} {
+		if _, err := call(t, b, "schedule_message", bad); err == nil {
+			t.Fatalf("accepted: %s", name)
+		}
+	}
+	if _, err := call(t, b, "schedule_message", args(ibu, "i1"), "Ibu"); err == nil || !strings.Contains(err.Error(), "unknown chat") {
+		t.Fatalf("forwarded out of a hidden chat: %v", err)
+	}
+	b.scheduleCmd(command{C: "schedule_forward", JID: ibu, From: budi, ID: "b2", Text: "liat bu", At: time.Now().Unix() + 60})
+	if got := listScheduled(t, b); got[0].JID != ibu || got[0].Text != "liat bu" || !strings.Contains(got[0].Forwards, "beres?") {
+		t.Fatalf("from the app: %+v", got)
 	}
 }
 

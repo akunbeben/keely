@@ -131,6 +131,27 @@ fn mode_pill(s: &State, p: &Pal) -> El {
     r
 }
 
+/// The message waiting for a chat to forward it to, above the chats.
+fn picking(s: &State, p: &Pal) -> El {
+    let Some(f) = &s.picking else { return el() };
+    let line = text(f.line.clone()).font(ty::PREVIEW).color(p.muted).truncate();
+    row().key("picking").w_full().px(12.0).pb(10.0).child(
+        row().w_full().radius(8.0).fill(p.field).clip_rounded(8.0).center_y().pr(6.0)
+            .child(el().w(4.0).h_full().fill(p.accent))
+            .child(col().grow(1.0).shrink().px(10.0).py(6.0).gap(1.0)
+                .child(text("Forward to…").font(ty::SMALL).color(p.accent))
+                .child(if s.sensor { line.blur(5.0) } else { line }))
+            .child(
+                el().key("cancel-pick").role("button").label("Cancel forward").size(28.0, 28.0).radius(14.0).center().hover_fill(p.hover)
+                    .child(text("✕").font(ty::SMALL).color(p.muted))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.cancel_pick();
+                        s.normal(Pane::Chat, tx);
+                    }),
+            ),
+    )
+}
+
 fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let inset = cx.chrome_insets().leading;
     let header = row()
@@ -266,6 +287,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .fill(p.sidebar)
         .child(header)
         .child(search)
+        .child(picking(s, p))
         .child(body)
         .child(footer)
 }
@@ -536,7 +558,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .fill(p.panel)
         .child(thread);
 
-    let empty = s.draft.text.trim().is_empty() && s.attachments.is_empty();
+    let empty = s.draft.text.trim().is_empty() && s.attachments.is_empty() && s.forward.is_none();
     let typing_mode = s.mode == Mode::Insert && s.pane == Pane::Chat;
     let field = text_input(&s.draft, ty::MSG)
         .key("composer")
@@ -580,9 +602,11 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         send.child(icons::send(fg)).on_press(|s: &mut State, tx: &mut Tx| s.send_draft(tx))
     };
     let mut extra = None;
-    if let Some(id) = s.editing.as_ref().or(s.reply.as_ref()) {
+    if s.editing.is_some() || s.reply.is_some() || s.forward.is_some() {
         let editing = s.editing.is_some();
-        let (who, quoted) = match s.messages.iter().find(|m| &m.id == id) {
+        let id = s.editing.as_ref().or(s.reply.as_ref());
+        let (who, quoted) = match id.and_then(|id| s.messages.iter().find(|m| &m.id == id)) {
+            _ if let Some(f) = &s.forward => ("Forward".to_owned(), f.line.clone()),
             Some(m) => {
                 let author = if m.sender_name.is_empty() { &open.name } else { &m.sender_name };
                 let who = if editing { "Edit message".to_owned() } else if m.from_me { "Replying to yourself".to_owned() } else { format!("Replying to {}", format::name(author, s.sensor)) };
@@ -603,13 +627,14 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                                 if s.sensor && !editing { q.blur(5.0) } else { q }
                             })),
                 )
-                .child(
+                // A scheduled message keeps what it forwards.
+                .child(if s.forward.is_some() && s.sched_edit.is_some() { el() } else {
                     row().key("cancel-extra").role("button").label("Batal").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y().hover_fill(p.hover)
                         .child(text("✕").font(ty::NAME).color(p.muted))
                         .on_press(|s: &mut State| {
                             s.cancel_compose();
-                        }),
-                ),
+                        })
+                }),
         );
     }
     let composer = row()

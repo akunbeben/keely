@@ -119,21 +119,6 @@ fn dialog(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let idx = *idx;
             s.delete_msg(idx, true, tx);
         }
-        Some(Dialog::Forward { .. }) => {
-            let n = s.fwd_visible().len().min(8);
-            let step = match (ctrl_char(ev), &ev.key) {
-                (Some('n' | 'j'), _) | (_, Key::Down) => 1,
-                (Some('p' | 'k'), _) | (_, Key::Up) => -1,
-                (Some('['), _) => {
-                    s.close_dialog(tx);
-                    return true;
-                }
-                _ => return false,
-            };
-            if n > 0 {
-                s.fwd_cursor = (s.fwd_cursor as isize + step).clamp(0, n as isize - 1) as usize;
-            }
-        }
         _ => return false,
     }
     true
@@ -165,6 +150,9 @@ fn insert(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Escape in the time field closes the picker.
         if tx.focused() == Some("when") {
             s.close_schedule();
+        }
+        if search {
+            s.cancel_pick();
         }
         s.normal(if search { Pane::List } else { Pane::Chat }, tx);
         return true;
@@ -267,6 +255,9 @@ fn motion(s: &mut State, delta: isize, tx: &mut Tx) {
 
 fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.mode = Mode::Normal;
+    if is_escape(ev) && s.cancel_pick() {
+        return true;
+    }
     if is_escape(ev) {
         // Escape steps back: an open chat or the overview to the list, then the list's own views.
         if s.pane == Pane::Chat && s.pending.is_empty() && (s.open.is_none() || !s.cancel_compose()) {

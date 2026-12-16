@@ -83,7 +83,7 @@ func (b *Bridge) handle(c command) {
 		}()
 	case "draft_done":
 		b.draftDone(c)
-	case "schedule", "schedule_update", "schedule_send", "schedule_cancel":
+	case "schedule", "schedule_forward", "schedule_update", "schedule_send", "schedule_cancel":
 		go b.scheduleCmd(c)
 	case "start":
 		go b.startChat(c.Phone)

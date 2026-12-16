@@ -192,7 +192,7 @@ func (b *Bridge) edit(c command) {
 	b.markDirty()
 }
 
-// forward sends a copy of message `id` from chat `from` to chat `to`.
+// forward sends a copy of message `id` from chat `from` to another chat, with the user's text.
 func (b *Bridge) forward(c command) {
 	cli := b.client()
 	to, err := types.ParseJID(c.JID)
@@ -200,20 +200,66 @@ func (b *Bridge) forward(c command) {
 		b.fail("Not connected.")
 		return
 	}
-	src, err := b.store.GetWithMedia(b.ctx, c.From, c.ID)
-	if err != nil || src == nil {
-		return
+	src, err := b.forwardable(c.From, c.ID)
+	var text string
+	var tags []member
+	if err == nil {
+		text, tags, _, err = b.tagText(c.JID, strings.TrimSpace(c.Text))
 	}
-	msg, err := forwardProto(*src)
+	id := cli.GenerateMessageID()
+	if err == nil {
+		err = b.forwardAs(cli, to, *src, id)
+	}
 	if err != nil {
+		b.fail("Not forwarded: " + err.Error())
 		return
 	}
-	m := core.Forward(*src, cli.GenerateMessageID(), time.Now().Unix())
-	if err := b.showOutgoing(c.JID, &m); err != nil {
-		b.fail(err.Error())
-		return
+	// What the user adds follows as a reply that quotes the forward.
+	if text != "" {
+		if err := b.sendTextAs(cli, to, text, id, tags, cli.GenerateMessageID()); err != nil {
+			b.fail("Forwarded, but the message wasn't sent.")
+		}
 	}
-	go b.deliver(cli, to, m.ID, msg)
+}
+
+// forwardable is message `id` of chat `from`, whole, if it can be forwarded.
+func (b *Bridge) forwardable(from, id string) (*Msg, error) {
+	m, err := b.store.GetWithMedia(b.ctx, from, id)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("the message is gone")
+	}
+	return m, m.ForwardError()
+}
+
+// forwardAs sends a copy of `src` as message `id`, and returns once WhatsApp took or refused it.
+func (b *Bridge) forwardAs(cli *whatsmeow.Client, to types.JID, src Msg, id string) error {
+	msg, err := forwardProto(src)
+	if err != nil {
+		return err
+	}
+	m := core.Forward(src, id, time.Now().Unix())
+	// The original may have been deleted since it was scheduled, with its files.
+	for _, f := range []*string{&m.File, &m.Thumb} {
+		if _, err := os.Stat(*f); err != nil {
+			*f = ""
+		}
+	}
+	if err := b.showOutgoing(to.String(), &m); err != nil {
+		return err
+	}
+	return b.deliver(cli, to, id, msg)
+}
+
+// sendTextAs sends text as message `id`, and returns once WhatsApp took or refused it.
+func (b *Bridge) sendTextAs(cli *whatsmeow.Client, to types.JID, text, reply string, tags []member, id string) error {
+	out := b.compose(core.Draft{ID: id, Chat: to.String(), Text: text, Tags: tags}, reply)
+	if err := b.showOutgoing(to.String(), &out.Msg); err != nil {
+		return err
+	}
+	return b.deliver(cli, to, id, textProto(out))
 }
 
 // showOutgoing stores an outgoing message as pending and shows it.

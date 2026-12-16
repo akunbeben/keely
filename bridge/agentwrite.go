@@ -224,13 +224,18 @@ type agentSched struct {
 	ReplyTo string   `json:"reply_to,omitempty"`
 	Files   []string `json:"files,omitempty"`
 	Tagged  []string `json:"tagged,omitempty"`
-	// Files that already went, of a message that stopped midway.
-	FilesSent int `json:"files_sent,omitempty"`
+	// The message it forwards, in one line. The text follows it, quoting it.
+	Forwards string `json:"forwards,omitempty"`
+	// Parts that already went, of a message that stopped midway: files, or a forward before its text.
+	PartsSent int `json:"parts_sent,omitempty"`
 }
 
 func toAgentSched(c Chat, m Scheduled) agentSched {
 	a := agentSched{ID: m.ID, Rev: m.Rev, JID: c.JID, Chat: c.Name, Text: m.Text, At: stamp(m.At), State: m.State,
-		ReplyTo: m.Reply, Files: m.Files, FilesSent: m.Part}
+		ReplyTo: m.Reply, Files: m.Files, PartsSent: m.Part}
+	if f := m.Forward; f != nil {
+		a.Forwards = describe(f.Kind, f.Text, f.Caption)
+	}
 	for _, t := range m.Mentions {
 		a.Tagged = append(a.Tagged, t.Name)
 	}
@@ -283,17 +288,17 @@ func parseAt(v string) (int64, error) {
 	return at.Unix(), nil
 }
 
-// tagText finds the members an agent tags in a group message, with a note on who they are.
-func (b *Bridge) tagText(c Chat, text string) (string, []member, string, error) {
-	jid, err := types.ParseJID(c.JID)
-	if err != nil || !core.IsGroup(c.JID) || !core.HasTag(text) {
+// tagText finds the members tagged in a message to a group, with a note for an agent on who they are.
+func (b *Bridge) tagText(chat, text string) (string, []member, string, error) {
+	jid, err := types.ParseJID(chat)
+	if err != nil || !core.IsGroup(chat) || !core.HasTag(text) {
 		return text, nil, "", nil
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, agentWait)
 	defer cancel()
 	members, err := b.groupMembers(ctx, jid)
 	if err != nil {
-		return "", nil, "", fmt.Errorf("nothing was scheduled or changed: the group's members, needed for the @ tags, could not be loaded: %w", err)
+		return "", nil, "", fmt.Errorf("nothing was sent or scheduled: the group's members, needed for the @ tags, could not be loaded: %w", err)
 	}
 	text, tags := core.FindTags(text, members)
 	if len(tags) == 0 {
@@ -315,6 +320,10 @@ func (b *Bridge) agentSchedule(req agentReq) (any, error) {
 		At      string   `json:"at"`
 		ReplyTo string   `json:"reply_to"`
 		Files   []string `json:"files"`
+		Forward *struct {
+			JID string `json:"jid"`
+			ID  string `json:"id"`
+		} `json:"forward"`
 	}
 	if err := parseArgs(req, &a); err != nil {
 		return nil, err
@@ -324,12 +333,22 @@ func (b *Bridge) agentSchedule(req agentReq) (any, error) {
 		return nil, err
 	}
 	text := strings.TrimSpace(a.Text)
-	if text == "" && len(a.Files) == 0 {
+	if text == "" && len(a.Files) == 0 && a.Forward == nil {
 		return nil, errors.New("text is empty")
 	}
 	at, err := parseAt(a.At)
 	if err != nil {
 		return nil, err
+	}
+	var forward *Msg
+	if a.Forward != nil {
+		from, err := b.findChat(a.Forward.JID, req.Hide)
+		if err != nil {
+			return nil, err
+		}
+		if forward, err = b.forwardable(from.JID, a.Forward.ID); err != nil {
+			return nil, fmt.Errorf("forward: %w", err)
+		}
 	}
 	if err := b.checkReply(c.JID, a.ReplyTo); err != nil {
 		return nil, err
@@ -337,13 +356,13 @@ func (b *Bridge) agentSchedule(req agentReq) (any, error) {
 	if err := b.checkFiles(a.Files); err != nil {
 		return nil, err
 	}
-	text, tags, note, err := b.tagText(c, text)
+	text, tags, note, err := b.tagText(c.JID, text)
 	if err != nil {
 		return nil, err
 	}
-	m, err := b.addScheduled(Scheduled{JID: c.JID, Text: text, Reply: a.ReplyTo, Mentions: tags, Files: a.Files, At: at})
+	m, err := b.addScheduled(Scheduled{JID: c.JID, Text: text, Reply: a.ReplyTo, Mentions: tags, Files: a.Files, Forward: forward, At: at})
 	if err != nil {
-		return nil, err
+		return nil, schedError(err)
 	}
 	return map[string]any{"scheduled": toAgentSched(c, m), "status": "Scheduled for " + c.Name + " at " + stamp(m.At) +
 		"." + note + " Keely sends it then if it is open and online."}, nil
@@ -361,7 +380,9 @@ func schedError(err error) error {
 	case errors.Is(err, core.ErrChanged):
 		return errors.New("this message changed since you read it. Read list_scheduled again before changing it")
 	case errors.Is(err, core.ErrPartSent):
-		return errors.New("some of this message's files already went, so it can't be changed. It can be cancelled")
+		return errors.New("part of this message already went, so it can't be changed. It can be cancelled")
+	case errors.Is(err, core.ErrForward):
+		return errors.New("a forward takes text, but no files or reply_to")
 	case errors.Is(err, core.ErrPast):
 		return errors.New("the message's time has passed: give a new at")
 	}
@@ -420,7 +441,7 @@ func (b *Bridge) agentUpdateScheduled(req agentReq) (any, error) {
 		change.At = &at
 	}
 	if a.Text != nil {
-		text, tags, n, err := b.tagText(c, *a.Text)
+		text, tags, n, err := b.tagText(c.JID, *a.Text)
 		if err != nil {
 			return nil, err
 		}
@@ -456,7 +477,7 @@ func (b *Bridge) agentCancelScheduled(req agentReq) (any, error) {
 	b.emitScheduled()
 	status := "Cancelled. It won't be sent to " + c.Name + "."
 	if m.Part > 0 {
-		status = fmt.Sprintf("Cancelled the rest. %d of its %d files had already gone to %s.", m.Part, len(m.Files), c.Name)
+		status = fmt.Sprintf("Cancelled the rest. %d of its %d parts had already gone to %s.", m.Part, m.Parts(), c.Name)
 	}
 	return map[string]any{"cancelled": toAgentSched(c, m), "status": status}, nil
 }

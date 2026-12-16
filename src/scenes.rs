@@ -17,6 +17,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("scheduled", scheduled),
     ("scheduled-list", scheduled_list),
     ("schedule-edit", schedule_edit),
+    ("forward-pick", forward_pick),
+    ("forward", forward),
     ("scheduled-chats", scheduled_chats),
     ("drafted", drafted),
 ];
@@ -279,6 +281,26 @@ fn scheduled_list(s: &mut State) {
 fn schedule_edit(s: &mut State) {
     scheduled(s);
     s.scene_edit("s1");
+}
+
+fn held() -> crate::composer::Forward {
+    crate::composer::Forward { from: String::new(), id: "m4".into(), line: "Server quote 2026.pdf".into() }
+}
+
+/// A message waiting for the chat to forward it to.
+fn forward_pick(s: &mut State) {
+    chat(s);
+    s.attachments.clear();
+    s.reply = None;
+    s.picking = Some(held());
+    s.mode = crate::Mode::Insert;
+    s.pane = crate::Pane::List;
+}
+
+/// A forward in the composer, with the text that follows it, being scheduled.
+fn forward(s: &mut State) {
+    schedule(s);
+    s.forward = Some(held());
 }
 
 /// The chat list with scheduled messages in three chats, none open.

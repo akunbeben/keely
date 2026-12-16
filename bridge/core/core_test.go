@@ -331,10 +331,48 @@ func TestScheduledRecover(t *testing.T) {
 		t.Errorf("between parts: %+v", m)
 	}
 	m := Scheduled{Text: "a", Reply: "r", Files: []string{"/a", "/b"}}
-	if f, text, reply, _ := m.Piece(0); f != "/a" || text != "a" || reply != "r" {
+	if p := m.Next(); p.File != "/a" || p.Text != "a" || p.Reply != "r" {
 		t.Error("the text and the reply go with the first file")
 	}
-	if f, text, reply, _ := m.Piece(1); f != "/b" || text != "" || reply != "" {
+	if p := m.Sent().Next(); p.File != "/b" || p.Text != "" || p.Reply != "" {
 		t.Error("the second file repeats the text")
+	}
+}
+
+// A forward goes first, then its text, quoting it.
+func TestScheduledForward(t *testing.T) {
+	now, later, text, none := time.Unix(1000, 0), int64(5000), "x", ""
+	src := &Msg{ID: "m1", Kind: KindImage, Text: "nota", Media: []byte{1}}
+	m, err := NewScheduled(Scheduled{JID: budi, Forward: src, At: 4000})
+	if err != nil || m.Parts() != 1 || m.Next().Forward != src || !m.Sending("f1").Sent().Done() {
+		t.Fatalf("%+v %v", m, err)
+	}
+	noted, err := NewScheduled(Scheduled{JID: budi, Forward: src, Text: "cek ini", Mentions: []Member{{"1@lid", "Ana"}}, At: 4000})
+	if err != nil || noted.Parts() != 2 || noted.Next().Text != "" {
+		t.Fatalf("with text: %+v %v", noted, err)
+	}
+	// Also when the app stopped between the two.
+	for name, half := range map[string]Scheduled{"sent": noted.Sending("f1").Sent(), "recovered": noted.Sending("f1").Recover(true)} {
+		if p := half.Next(); half.Done() || p.Forward != nil || p.Text != "cek ini" || p.Reply != "f1" || len(p.Tags) != 1 || !half.Sending("t1").Sent().Done() {
+			t.Errorf("%s: %+v", name, half)
+		}
+	}
+	for name, bad := range map[string]Scheduled{
+		"with a file": {Forward: src, Files: []string{"/a"}}, "with a reply": {Forward: src, Reply: "q"},
+		"deleted": {Forward: &Msg{Kind: KindRevoked}}, "a call": {Forward: &Msg{Kind: KindCall, Text: "Voice call"}},
+		"media without details": {Forward: &Msg{Kind: KindAudio, Text: "[Voice message]"}}, "nothing": {Forward: &Msg{}},
+	} {
+		if _, err := NewScheduled(bad); err == nil {
+			t.Errorf("scheduled a forward %s", name)
+		}
+	}
+	if got, err := m.Rewrite(Scheduled{Text: "x", At: later}); err != nil || got.Forward != src || got.Text != "x" || got.At != later {
+		t.Errorf("user: %+v %v", got, err)
+	}
+	if got, err := noted.Revise(0, Revision{Text: &none, At: &later}, now); err != nil || got.Forward != src || got.Parts() != 1 {
+		t.Errorf("agent takes the text off: %+v %v", got, err)
+	}
+	if got, err := m.Revise(0, Revision{Text: &text}, now); err != nil || got.Parts() != 2 {
+		t.Errorf("agent adds a text: %+v %v", got, err)
 	}
 }

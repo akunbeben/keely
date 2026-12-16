@@ -1,11 +1,10 @@
-//! Modal sheets: keyboard help, a new chat by number, confirmations and the forward picker.
+//! Modal sheets: keyboard help, a new chat by number and confirmations.
 
-use rune::{Color, El, Tx, col, el, row, spacer, text, text_input};
+use rune::{El, Tx, col, el, row, spacer, text, text_input};
 
 use crate::theme::{Pal, ty};
 use crate::ui::{Btn, button, kbd};
 use crate::actions::{ChatAct, Confirm};
-use crate::ui::avatar_pic;
 use crate::{Dialog, State, format, keys};
 
 pub fn view(s: &State, d: &Dialog, p: &Pal) -> El {
@@ -14,7 +13,6 @@ pub fn view(s: &State, d: &Dialog, p: &Pal) -> El {
         Dialog::NewChat => new_chat(s, p),
         Dialog::Confirm(c) => confirm(c, s.sensor, p),
         Dialog::DeleteMsg { idx, everyone } => delete_msg(*idx, *everyone, p),
-        Dialog::Forward { .. } => forward(s, p),
     };
     el().key("scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -153,45 +151,4 @@ fn delete_msg(idx: usize, everyone: bool, p: &Pal) -> El {
             "The message is removed only from your devices."
         }).font(ty::PREVIEW).color(p.muted).wrap())
         .child(actions)
-}
-
-fn forward(s: &State, p: &Pal) -> El {
-    let field = text_input(&s.fwd_query, ty::BODY)
-        .key("fwd-query")
-        .label("Search chats")
-        .placeholder("Search chats", p.faint)
-        .color(p.text)
-        .caret_color(p.accent)
-        .w_full()
-        .h(40.0)
-        .px(14.0)
-        .radius(10.0)
-        .fill(p.field)
-        .align_y(rune::Align::Center)
-        .on_edit(|s: &mut State| &mut s.fwd_query)
-        .on_input_change(|s: &mut State, _: &mut Tx| s.fwd_cursor = 0)
-        .on_submit(|s: &mut State, tx: &mut Tx| s.forward_pick(tx));
-    let mut list = col().w_full().gap(1.0);
-    for (pos, &i) in s.fwd_visible().iter().take(8).enumerate() {
-        let c = &s.chats[i];
-        let name = format::name(&c.name, s.sensor);
-        let on = pos == s.fwd_cursor;
-        list = list.child(
-            row().key(format!("fwd/{}", c.jid)).w_full().h(48.0).px(10.0).gap(12.0).center_y().radius(10.0)
-                .fill(if on { p.selected } else { Color::TRANSPARENT })
-                .hover_fill(p.hover)
-                .child(avatar_pic(s.avatars.get(&c.avatar).filter(|_| !s.sensor), &c.jid, &name, 32.0, p.dark))
-                .child(text(name).font(ty::NAME).color(p.text).truncate().grow(1.0))
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.fwd_cursor = pos;
-                    s.forward_pick(tx);
-                }),
-        );
-    }
-    col().key("forward-sheet")
-        .w(440.0)
-        .child(title("Forward to…", p))
-        .child(field)
-        .child(list)
-        .child(text("Ctrl-n  Ctrl-p to pick · Enter sends to the selected chat").font(ty::META).color(p.faint))
 }

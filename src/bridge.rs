@@ -108,6 +108,9 @@ pub struct Scheduled {
     /// Copies of the files it sends, kept by the bridge.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The message it forwards, as it was when scheduled. Its text follows, quoting it.
+    #[serde(default)]
+    pub forward: Option<Msg>,
     pub at: i64,
     pub state: String,
 }
@@ -137,6 +140,16 @@ pub struct DraftAnswer {
 }
 
 impl Msg {
+    /// One line of what it holds.
+    pub fn line(&self) -> String {
+        match (self.kind.as_str(), self.text.is_empty()) {
+            ("image", true) => "Photo".into(),
+            ("video", true) => "Video".into(),
+            ("sticker", _) => "Sticker".into(),
+            _ => self.text.replace('\n', " "),
+        }
+    }
+
     /// A photo or sticker, which the viewer shows.
     pub fn is_media(&self) -> bool {
         matches!(self.kind.as_str(), "image" | "sticker")
@@ -215,10 +228,13 @@ pub enum Command {
     Edit { jid: String, id: String, text: String },
     /// `on`: for everyone, else for this account only.
     Delete { jid: String, id: String, on: bool },
-    Forward { jid: String, from: String, id: String },
+    /// `text` follows as a reply that quotes the forward, unless it's empty. The bridge finds its tags.
+    Forward { jid: String, from: String, id: String, text: String },
     /// Sends `files` (the first captioned with `text`) or `text` alone at `at` (Unix seconds),
     /// if the app is running and online then.
     Schedule { jid: String, text: String, reply: String, mentions: Vec<Member>, files: Vec<String>, at: i64 },
+    /// `Forward` at `at`.
+    ScheduleForward { jid: String, from: String, id: String, text: String, at: i64 },
     /// Rewrites scheduled message `id` before any of it went.
     ScheduleUpdate { id: String, jid: String, text: String, reply: String, mentions: Vec<Member>, files: Vec<String>, at: i64 },
     /// Makes a scheduled message due now.

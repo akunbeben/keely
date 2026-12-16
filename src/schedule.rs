@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone
 use rune::{Color, El, Tx, col, el, row, text, text_input};
 
 use crate::bridge::{Command, Scheduled};
-use crate::composer::Composer;
+use crate::composer::{Composer, Forward};
 use crate::theme::{Pal, ty};
 use crate::{State, format, fmt};
 
@@ -136,6 +136,17 @@ impl Scheduled {
             _ => None,
         }
     }
+
+    /// One line of what it sends.
+    fn preview(&self) -> String {
+        let text = self.text.replace('\n', " ");
+        match (&self.forward, text.is_empty()) {
+            (Some(m), true) => format!("↪ {}", m.line()),
+            (Some(m), false) => format!("↪ {} · {text}", m.line()),
+            (None, false) => text,
+            (None, true) => self.files.first().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
 }
 
 /// A scheduled message open in the composer for editing, and the composer it replaced.
@@ -186,7 +197,7 @@ impl State {
         let text = self.draft.text.trim().to_owned();
         let Some(open) = &self.open else { return };
         let at = parse_when(&self.when.text, Local::now());
-        let problem = if text.is_empty() && self.attachments.is_empty() {
+        let problem = if text.is_empty() && self.attachments.is_empty() && self.forward.is_none() {
             Some("Write a message first")
         } else if at.is_none() {
             Some("Pick a time first")
@@ -201,6 +212,7 @@ impl State {
         };
         let jid = open.jid.clone();
         let reply = self.reply.take().unwrap_or_default();
+        let forward = self.forward.take();
         let mut text = text;
         let mentions = self.take_tags(&mut text);
         let files = std::mem::take(&mut self.attachments).into_iter().map(|f| f.to_string_lossy().into_owned()).collect();
@@ -215,7 +227,10 @@ impl State {
                 self.notify(format!("Schedule changed · {}", fmt::when(at)), tx);
             }
             None => {
-                self.send(Command::Schedule { jid, text, reply, mentions, files, at });
+                self.send(match forward {
+                    Some(f) => Command::ScheduleForward { jid, from: f.from, id: f.id, text, at },
+                    None => Command::Schedule { jid, text, reply, mentions, files, at },
+                });
                 self.notify(format!("Scheduled {}", fmt::when(at)), tx);
             }
         }
@@ -277,6 +292,8 @@ impl State {
             text: m.text,
             files: m.files.iter().map(Into::into).collect(),
             reply: Some(m.reply).filter(|r| !r.is_empty()),
+            // What it forwards is the bridge's: shown here, not changed.
+            forward: m.forward.map(|f| Forward { from: String::new(), id: String::new(), line: f.line() }),
             tagged: m.mentions,
         });
         self.scheduling = true;
@@ -320,6 +337,7 @@ impl State {
             text,
             files: before.files.into_iter().chain(cur.files).collect(),
             reply: cur.reply.or(before.reply),
+            forward: before.forward,
             tagged: before.tagged.into_iter().chain(cur.tagged).collect(),
         });
     }
@@ -367,9 +385,7 @@ fn item(s: &State, m: &Scheduled, p: &Pal) -> El {
             body = body.child(text(m.files.len().to_string()).font(ty::SMALL).color(p.muted));
         }
     }
-    let first_file = m.files.first().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned());
-    let preview = if m.text.is_empty() { first_file.unwrap_or_default() } else { m.text.replace('\n', " ") };
-    let preview = text(preview).font(ty::PREVIEW).color(p.muted).truncate().shrink();
+    let preview = text(m.preview()).font(ty::PREVIEW).color(p.muted).truncate().shrink();
     body = body.child(if s.sensor { preview.blur(5.0) } else { preview });
     let mut r = row().key(format!("sched/{id}")).w_full().px(10.0).py(6.0).gap(10.0).center_y().radius(8.0)
         .fill(p.field)
@@ -486,7 +502,7 @@ pub fn bar(s: &State, p: &Pal) -> El {
             text(summary).font(ty::H2).color(color).truncate().grow(1.0).shrink(),
         )
         .child(field)
-        .child(if s.sched_edit.is_some() {
+        .child(if s.sched_edit.is_some() && s.forward.is_none() {
             small("Move to draft", "sched-to-draft".into(), p).h(32.0).radius(16.0).on_press(|s: &mut State, tx: &mut Tx| s.sched_to_draft(tx))
         } else {
             el()
@@ -561,9 +577,7 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
     if !m.files.is_empty() {
         line2 = line2.child(crate::icons::clip(p.muted).size(14.0, 14.0));
     }
-    let first_file = m.files.first().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned());
-    let preview = if m.text.is_empty() { first_file.unwrap_or_default() } else { m.text.replace('\n', " ") };
-    let preview = text(preview).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
+    let preview = text(m.preview()).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
     line2 = line2.child(if s.sensor && !cursor { preview.blur(5.0) } else { preview });
     let jid = m.jid.clone();
     let mut r = row().key(format!("sched-row/{}", m.id)).role("option").label(name.clone()).w_full().h(68.0).px(10.0).gap(12.0).center_y().radius(12.0)
@@ -589,8 +603,7 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
 /// A scheduled message on the overview: its chat, what it says, and when it goes.
 pub fn overview_row(s: &State, m: &Scheduled, cursor: bool, p: &Pal) -> El {
     let alert = m.needs_check();
-    let first_file = m.files.first().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned());
-    let preview = if m.text.is_empty() { first_file.unwrap_or_default() } else { m.text.replace('\n', " ") };
+    let preview = m.preview();
     let label = m.state_label().map(|l| format!("{l} · ")).unwrap_or_default();
     let line2 = text(format!("{label}{preview}")).font(ty::PREVIEW).color(if alert { p.danger } else { p.muted }).truncate().grow(1.0).shrink();
     let name = s.chats.iter().find(|c| c.jid == m.jid).map_or(m.jid.as_str(), |c| c.name.as_str());

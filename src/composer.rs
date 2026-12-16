@@ -9,25 +9,41 @@ use rune::Tx;
 use crate::bridge::{Command, DraftAnswer, DraftReq, Member};
 use crate::{State, format};
 
+/// A message to forward, picked in chat `from`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Forward {
+    pub from: String,
+    pub id: String,
+    /// What it holds, in one line.
+    pub line: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Composer {
     pub text: String,
     pub files: Vec<PathBuf>,
     /// The message it replies to.
     pub reply: Option<String>,
+    /// The message it forwards. The text then follows it, as a reply that quotes it; files and
+    /// another reply can't.
+    pub forward: Option<Forward>,
     /// People tagged in the text.
     pub tagged: Vec<Member>,
 }
 
 impl Composer {
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.files.is_empty() && self.reply.is_none()
+        self.text.trim().is_empty() && self.files.is_empty() && self.reply.is_none() && self.forward.is_none()
     }
 
-    /// One line for the chat list: the text, else the first file's name.
+    /// One line for the chat list: the text, else the first file's name or what it forwards.
     pub fn preview(&self) -> Option<&str> {
         let text = self.text.trim();
-        if text.is_empty() { self.files.first()?.file_name()?.to_str() } else { Some(text) }
+        match (text.is_empty(), self.files.first(), &self.forward) {
+            (false, ..) => Some(text),
+            (_, Some(f), _) => f.file_name()?.to_str(),
+            (.., f) => f.as_ref().map(|f| f.line.as_str()),
+        }
     }
 
     /// Names this exact content, so an agent replaces only what it has read.
@@ -43,8 +59,9 @@ impl Composer {
         let files = req.files.iter().map(PathBuf::from);
         match req.op.as_str() {
             "read" => Ok(self.clone()),
+            _ if self.forward.is_some() => Err("The composer holds a message the user is forwarding. Nothing was drafted: ask them to send or cancel it, then try again".into()),
             "replace" if req.rev != self.rev() => Err("The composer changed since you read it. Read it again with read_draft before replacing it".into()),
-            "replace" => Ok(Composer { text: req.text.clone(), files: files.collect(), reply, tagged: Vec::new() }),
+            "replace" => Ok(Composer { text: req.text.clone(), files: files.collect(), reply, ..Default::default() }),
             "add" => {
                 if reply.is_some() && self.reply.is_some() && reply != self.reply {
                     return Err("The composer already replies to another message. Read it with read_draft, then replace it with replace_rev".into());
@@ -71,7 +88,7 @@ impl Composer {
 impl State {
     /// What the open chat's composer holds.
     fn composer(&self) -> Composer {
-        Composer { text: self.draft.text.clone(), files: self.attachments.clone(), reply: self.reply.clone(), tagged: self.tagged.clone() }
+        Composer { text: self.draft.text.clone(), files: self.attachments.clone(), reply: self.reply.clone(), forward: self.forward.clone(), tagged: self.tagged.clone() }
     }
 
     /// Empties the composer and returns what it held. The text of a sent message being edited is
@@ -91,6 +108,7 @@ impl State {
         self.draft.set_caret(end);
         self.attachments = c.files;
         self.reply = c.reply;
+        self.forward = c.forward;
         self.tagged = c.tagged;
     }
 

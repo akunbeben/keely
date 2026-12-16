@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -248,6 +249,17 @@ func Compose(d Draft, me Account) Outgoing {
 	}
 	out.Msg = m
 	return out
+}
+
+// ForwardError says why a message can't be forwarded, nil when it can.
+func (m Msg) ForwardError() error {
+	switch {
+	case m.Kind == KindRevoked || m.Kind == KindCall || m.Empty():
+		return errors.New("a deleted message or a call can't be forwarded")
+	case m.HasMedia() && len(m.Media) == 0: // voice messages from older versions kept none
+		return errors.New("this message's media can't be forwarded")
+	}
+	return nil
 }
 
 // Forward is a copy of a stored message as the chat it goes to shows it.
