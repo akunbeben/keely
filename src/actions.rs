@@ -204,6 +204,7 @@ impl State {
     pub fn toggle_archived_view(&mut self) {
         self.archived_view = !self.archived_view;
         self.sched_view = false;
+        self.themes.open = false;
         self.cursor = 0;
     }
 }

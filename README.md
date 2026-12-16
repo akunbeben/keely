@@ -74,6 +74,12 @@ The words come from `reply-rules.json` in the data folder. Without the file, Eng
 
 Each entry is a regular expression, matched as whole words and ignoring case. A list in the file replaces that default list, and lists you leave out keep their defaults. If the file is broken, the app shows an error and uses the defaults. To start, copy [examples/reply-rules.en.json](examples/reply-rules.en.json), which holds the English defaults, and edit it. [examples/reply-rules.id.json](examples/reply-rules.id.json) adds Indonesian.
 
+## Themes
+
+Keely can wear VS Code color themes. Click the palette at the bottom of the chat list, search for a theme such as `dracula`, press Enter, and click a result to add it. A link to an extension's page works too. Choose file reads a `.vsix` package or a theme's `.json` file.
+
+Search and downloads use [Open VSX](https://open-vsx.org). A theme that is only in the VS Code Marketplace can be added from its `.vsix` file.
+
 ## Calls
 
 macOS only, for personal chats. The call buttons at the top right of a chat open it in the official WhatsApp app, start the call there, and close WhatsApp's main window once the call window is up.
@@ -102,6 +108,7 @@ Prefer the mouse? Click `help` at the bottom of the chat list and choose Simple.
 | `p` `u` `s`, `dd`, `Space a` | Pin, mark unread, archive, delete the chat under the cursor; show the archive |
 | `Space f` | Attach photos, videos or files. Pasting a picture or copied files attaches them too |
 | `Space s` | Sensor for screen sharing: blur chat text and pictures |
+| `Space c` | Themes; `x` removes one |
 
 Right-click a message or a chat for the same actions.
 

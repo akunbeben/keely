@@ -25,6 +25,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("simple", simple),
     ("simple-chats", simple_chats),
     ("simple-help", simple_help),
+    ("themes", themes),
+    ("themes-found", themes_found),
 ];
 
 fn now() -> i64 {
@@ -49,6 +51,20 @@ fn simple_chats(s: &mut State) {
 fn simple_help(s: &mut State) {
     simple(s);
     s.dialog = Some(Dialog::Help);
+}
+
+/// The theme list, with the themes in the file `KEELY_THEMES` names. `KEELY_THEME` is in use.
+fn themes(s: &mut State) {
+    simple(s);
+    let all = std::env::var("KEELY_THEMES").ok().and_then(|f| std::fs::read_to_string(f).ok());
+    s.scene_themes(all.and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default(), std::env::var("KEELY_THEME").ok());
+    s.themes.open = true;
+}
+
+fn themes_found(s: &mut State) {
+    themes(s);
+    let found = [("dracula-theme.theme-dracula", "Dracula Theme Official"), ("Dracula-2.dracula-2", "Dracula Remastered"), ("PROxZIMA.sweetdracula", "Sweet Dracula")];
+    s.scene_found("dracula", found.map(|(id, name)| crate::themes::Found { id: id.into(), name: name.into(), publisher: id.split('.').next().unwrap_or_default().into() }).into());
 }
 
 /// Files waiting to be sent: those in `KEELY_SCENE_FILES`, as a `PATH`-like list.

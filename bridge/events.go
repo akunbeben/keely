@@ -85,6 +85,8 @@ func (b *Bridge) handle(c command) {
 		b.draftDone(c)
 	case "schedule", "schedule_forward", "schedule_update", "schedule_send", "schedule_cancel":
 		go b.scheduleCmd(c)
+	case "theme_search", "theme_install", "theme_import":
+		go b.themeCmd(c)
 	case "start":
 		go b.startChat(c.Phone)
 	case "relink":

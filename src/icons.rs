@@ -21,6 +21,10 @@ pub fn chevron_down(color: Color) -> El {
     icon("M6 9.5l6 6l6-6", 16.0, 2.2, color)
 }
 
+pub fn palette(color: Color) -> El {
+    icon("M12 3a9 9 0 1 0 0 18c1.2 0 1.9-.8 1.9-1.8c0-1.3-1.2-1.5-1.2-2.6c0-.9.7-1.6 1.7-1.6H17a4 4 0 0 0 4-4c0-4.4-4-8-9-8M7.6 12.2v.1M9.4 8v.1M14 7.3v.1M17 10.3v.1", 19.0, 1.8, color)
+}
+
 pub fn help(color: Color) -> El {
     icon("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18M9.6 9.6a2.5 2.5 0 1 1 3.6 2.3c-.8.4-1.2.9-1.2 1.8M12 16.8v.1", 18.0, 1.8, color)
 }
@@ -38,8 +42,7 @@ pub fn send(color: Color) -> El {
 }
 
 /// The app's mark, as on its icon: a chat bubble holding a prompt and a cursor.
-pub fn mark(accent: Color, size: f32) -> El {
-    let ink = Color::srgb(0x0c8a52);
+pub fn mark(accent: Color, ink: Color, size: f32) -> El {
     canvas(
         Shape::new()
             .view_box(1024.0, 1024.0)

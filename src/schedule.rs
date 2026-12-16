@@ -241,6 +241,7 @@ impl State {
     pub fn toggle_sched_view(&mut self) {
         self.sched_view = !self.sched_view;
         self.archived_view = false;
+        self.themes.open = false;
         self.sched_cursor = 0;
         self.pane = crate::Pane::List;
     }

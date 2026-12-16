@@ -18,7 +18,7 @@ const COMPOSER_H: f32 = 52.0;
 const PHOTO_W: f32 = 330.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = pal(cx.system_dark());
+    let p = s.themes.palette().unwrap_or_else(|| pal(cx.system_dark()));
     let mut root = el().key("root").w_full().h_full().fill(p.bg);
     root = if s.linked {
         root.child(main(s, cx, &p))
@@ -120,7 +120,7 @@ fn status_pill(s: &State, p: &Pal) -> El {
 fn mode_pill(s: &State, p: &Pal) -> El {
     let (label, fill, fg) = match s.mode {
         Mode::Normal => ("NORMAL", p.accent, p.on_accent),
-        Mode::Insert => ("INSERT", p.tick_read, Color::srgb(0x06131c)),
+        Mode::Insert => ("INSERT", p.tick_read, crate::vscode::readable(Color::srgb(0x06131c), p.tick_read, 4.5)),
     };
     let mut r = row().key("mode").gap(8.0).center_y().child(
         text(label).font(ty::BADGE).color(fg).px(8.0).py(3.0).radius(5.0).fill(fill),
@@ -208,10 +208,14 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .child(field),
     );
 
+    let search = if s.themes.open { crate::themes::search(s, p) } else { search };
+
     let visible = s.visible();
     let list_active = s.pane == Pane::List;
     let pal = *p;
-    let body = if s.sched_view {
+    let body = if s.themes.open {
+        crate::themes::list(s, cx.system_dark(), p)
+    } else if s.sched_view {
         col().key("sched-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
             .child(col().w_full().px(8.0).child(scheduled_row(s, p)))
             .child(crate::schedule::sidebar_list(s, p))
@@ -281,11 +285,13 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         footer
             .child(help.child(icons::help(p.muted)).child(text("Help").font(ty::SMALL).color(p.muted)))
             .child(spacer())
+            .child(themes_button(s, p))
             .child(sensor_button(s, p))
     } else {
         footer
             .child(mode_pill(s, p))
             .child(spacer())
+            .child(themes_button(s, p))
             .child(sensor_button(s, p))
             .child(help.child(text("help").font(ty::SMALL).color(p.faint)).child(kbd("?", p)))
     };
@@ -378,6 +384,14 @@ fn scheduled_row(s: &State, p: &Pal) -> El {
     r
 }
 
+/// Shows the themes in place of the chats.
+fn themes_button(s: &State, p: &Pal) -> El {
+    row().key("themes").role("button").label("Themes").help(s.style.tip("Themes", "Space c")).size(32.0, 32.0).radius(16.0).center()
+        .hover_fill(p.hover)
+        .child(icons::palette(if s.themes.open { p.accent } else { p.muted }))
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_themes(tx))
+}
+
 /// Turns sensor mode on and off.
 fn sensor_button(s: &State, p: &Pal) -> El {
     let label = if s.sensor { "Show chats" } else { "Hide chats" };
@@ -439,7 +453,7 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
     let jid = c.jid.clone();
     memo(
         format!("chat/{}", c.jid),
-        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.dark, hidden, sensor, sched, simple)),
+        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.key, hidden, sensor, sched, simple)),
         || {
             let unread = c.unread > 0 || c.marked_unread;
             let name = format::name(&c.name, sensor);
@@ -887,7 +901,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
     let ready = photo.is_some_and(|(_, r)| r);
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions), (idx, joined, selected, ready, p.dark, contact, hidden, sensor, simple)),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple)),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
             let r = 10.0;
@@ -1122,7 +1136,7 @@ fn toast(msg: &str, p: &Pal) -> El {
                 .px(16.0)
                 .py(10.0)
                 .radius(12.0)
-                .fill(if p.dark { Color::srgb(0x26333b) } else { Color::srgb(0x1f2c33) })
+                .fill(p.toast)
                 .shadow(8.0, 24.0, p.shadow)
                 .transition(Transition::offset(0.0, 12.0)),
         )

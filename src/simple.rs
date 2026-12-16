@@ -30,6 +30,8 @@ impl Style {
 pub enum Field {
     Search,
     Composer,
+    /// The search of the theme list.
+    Themes,
     /// The send time of the schedule picker.
     When,
 }
@@ -86,8 +88,8 @@ pub fn decide(c: &Ctx, ev: &KeyEvent) -> Act {
     if ev.key == Key::Escape {
         return Act::Back(back(c));
     }
-    // A field keeps its own keys. The search also moves through and opens its results.
-    if c.field.is_some_and(|f| f != Field::Search) {
+    // A field keeps its own keys. A search also moves through and opens its results.
+    if c.field.is_some_and(|f| !matches!(f, Field::Search | Field::Themes)) {
         return Act::Pass;
     }
     match &ev.key {
@@ -95,7 +97,8 @@ pub fn decide(c: &Ctx, ev: &KeyEvent) -> Act {
         Key::Down => Act::Move(1),
         Key::PageUp => Act::Move(-PAGE),
         Key::PageDown => Act::Move(PAGE),
-        Key::Enter if !c.control => Act::Open,
+        // The theme search finds on Enter, before there is a result to open.
+        Key::Enter if !c.control && c.field != Some(Field::Themes) => Act::Open,
         Key::Text(t) if c.field.is_none() && !ev.mods.cmd && !ev.mods.ctrl && !t.trim().is_empty() => {
             let field = if c.chat_open && !c.forwarding { Field::Composer } else { Field::Search };
             Act::Type(field, t.clone())
@@ -108,6 +111,7 @@ fn back(c: &Ctx) -> Back {
     let in_chat = c.chat_open && (c.field == Some(Field::Composer) || (c.field.is_none() && c.in_chat));
     match c.field {
         Some(Field::When) => Back::Schedule,
+        Some(Field::Themes) => Back::View,
         _ if c.forwarding => Back::Forward,
         _ if c.searching && !in_chat => Back::ClearSearch,
         Some(Field::Search) => Back::LeaveSearch,
@@ -173,6 +177,14 @@ mod tests {
         assert_eq!(esc(search), Back::LeaveSearch);
         assert_eq!(esc(Ctx { in_view: true, ..Default::default() }), Back::View);
         assert_eq!(esc(Ctx::default()), Back::Nothing);
+    }
+
+    #[test]
+    fn the_theme_search_moves_finds_and_leaves() {
+        let c = Ctx { field: Some(Field::Themes), in_view: true, chat_open: true, ..Default::default() };
+        assert_eq!(decide(&c, &key(Key::Down)), Act::Move(1));
+        assert_eq!(decide(&c, &key(Key::Enter)), Act::Pass);
+        assert_eq!(decide(&c, &key(Key::Escape)), Act::Back(Back::View));
     }
 
     #[test]

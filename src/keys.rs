@@ -32,6 +32,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ("Space f", "Send files"),
         ("Space t  Space T", "Schedule / scheduled list"),
         ("Space s", "Sensor"),
+        ("Space c", "Themes"),
         ("c", "New chat"),
     ]),
     ("Insert", &[
@@ -145,6 +146,7 @@ fn simple(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some("search") => Some(Field::Search),
         Some("composer") => Some(Field::Composer),
         Some("when") => Some(Field::When),
+        Some("theme-search") => Some(Field::Themes),
         _ => None,
     };
     if field == Some(Field::Composer) && tag_picker(s, ev) {
@@ -158,7 +160,7 @@ fn simple(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         forwarding: s.picking.is_some(),
         searching: !s.search.text.is_empty(),
         composing: s.scheduling || !s.attachments.is_empty() || s.editing.is_some() || s.forward.is_some() || s.reply.is_some(),
-        in_view: s.sched_view || s.archived_view,
+        in_view: s.sched_view || s.archived_view || s.themes.open,
     };
     match simple::decide(&ctx, ev) {
         Act::Pass => return false,
@@ -197,6 +199,7 @@ fn go_back(s: &mut State, b: Back, tx: &mut Tx) {
         Back::Compose => {
             s.cancel_compose();
         }
+        Back::View if s.themes.open => s.themes_back(tx),
         Back::View if s.sched_view => s.toggle_sched_view(),
         Back::View => s.toggle_archived_view(),
         Back::Chat => s.close_chat(tx),
@@ -244,6 +247,9 @@ fn viewer(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn insert(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.focused() == Some("theme-search") {
+        return theme_search(s, ev, tx);
+    }
     let search = tx.focused() == Some("search");
     if !search && tag_picker(s, ev) {
         return true;
@@ -276,6 +282,17 @@ fn insert(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Keys in the theme search: Escape goes to the list, which the arrows or Ctrl-n/p move through.
+fn theme_search(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match (ctrl_char(ev), &ev.key) {
+        _ if is_escape(ev) => s.normal(Pane::List, tx),
+        (Some('n' | 'j'), _) | (_, Key::Down) => motion(s, 1, tx),
+        (Some('p' | 'k'), _) | (_, Key::Up) => motion(s, -1, tx),
+        _ => return false,
+    }
+    true
+}
+
 /// Keys while the "@" tag picker is open: arrows or Ctrl-n/p move, Enter or Tab tags, Escape closes.
 fn tag_picker(s: &mut State, ev: &KeyEvent) -> bool {
     let n = s.mention_matches().len();
@@ -297,6 +314,11 @@ fn tag_picker(s: &mut State, ev: &KeyEvent) -> bool {
 }
 
 fn move_list(s: &mut State, delta: isize) {
+    if s.themes.open {
+        let last = s.themes.len().saturating_sub(1) as isize;
+        s.themes.cursor = (s.themes.cursor as isize + delta).clamp(0, last) as usize;
+        return;
+    }
     if s.sched_view {
         let n = s.scheduled.len() as isize;
         if n > 0 {
@@ -337,6 +359,7 @@ fn step(s: &mut State, delta: isize) {
 fn motion(s: &mut State, delta: isize, tx: &mut Tx) {
     step(s, delta);
     let (pos, len, key) = match s.pane {
+        Pane::List if s.themes.open => (s.themes.cursor, s.themes.len(), "theme-scroll"),
         Pane::List if s.sched_view => (s.sched_cursor, s.scheduled.len(), "sched-scroll"),
         Pane::List => (s.cursor, s.visible().len(), "chat-scroll"),
         Pane::Chat if s.open.is_none() => {
@@ -365,7 +388,9 @@ fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.pane == Pane::Chat && s.pending.is_empty() && (s.open.is_none() || !s.cancel_compose()) {
             s.pane = Pane::List;
         } else if s.pending.is_empty() && s.pane == Pane::List && !s.cancel_compose() {
-            if s.sched_view {
+            if s.themes.open {
+                s.themes_back(tx);
+            } else if s.sched_view {
                 s.toggle_sched_view();
             } else if s.archived_view {
                 s.toggle_archived_view();
@@ -423,6 +448,22 @@ fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.pending.clear();
     let chat_pane = s.pane == Pane::Chat;
     let sel = s.msel.filter(|_| chat_pane);
+    // The theme list: Enter, o or l use a theme, x or dd remove it, / searches.
+    if s.themes.open && !chat_pane {
+        let i = s.themes.cursor;
+        let mut mine = true;
+        match (op, c) {
+            (None, 'o' | 'l') => s.themes_pick(i, tx),
+            (None, 'x') | (Some('d'), 'd') => s.themes_remove(i, tx),
+            (None, '/' | 'i' | 'a') => tx.focus("theme-search", false),
+            // These act on the chat under the cursor, which is hidden.
+            (None, 'p' | 'u' | 's') => {}
+            _ => mine = false,
+        }
+        if mine {
+            return true;
+        }
+    }
     // The scheduled list in the sidebar: e edit, s send now, x or dd delete.
     if s.sched_view && !chat_pane && op.is_none_or(|o| o == 'd')
         && let Some(id) = s.scheduled.get(s.sched_cursor).map(|m| m.id.clone())
@@ -449,6 +490,7 @@ fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Space is the leader: Space then a key runs an app command, as <leader> does in Neovim.
         (Some(LEADER), 'x') => s.open_selected_link(tx),
         (Some(LEADER), 's') => s.toggle_sensor(tx),
+        (Some(LEADER), 'c') => s.toggle_themes(tx),
         (Some(LEADER), 'f') => s.pick_files(tx),
         (Some(LEADER), 't') => s.ask_schedule(tx),
         (Some(LEADER), 'T') => s.toggle_sched_view(),
@@ -519,6 +561,7 @@ fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Enter and `o`: open the chat under the cursor to type, or the photo under it.
 fn activate(s: &mut State, tx: &mut Tx) {
     match s.pane {
+        Pane::List if s.themes.open => s.themes_pick(s.themes.cursor, tx),
         Pane::List if s.sched_view => s.open_sched_chat(tx),
         Pane::List => {
             let i = s.cursor;

@@ -211,6 +211,12 @@ pub enum Event {
     Deleted { jid: String, id: String },
     Members { jid: String, members: Vec<Member> },
     Scheduled { items: Vec<Scheduled> },
+    /// What `Command::ThemeSearch` with this text found.
+    ThemeResults { query: String, items: Vec<crate::themes::Found> },
+    /// The themes an install or import read.
+    ThemesAdded { themes: Vec<crate::vscode::Theme> },
+    /// The last theme command failed.
+    ThemeFailed { text: String },
     /// An AI agent reads or writes a chat's composer. `Command::DraftDone` answers it by `id`.
     Draft(DraftReq),
     Error { text: String },
@@ -250,6 +256,11 @@ pub enum Command {
     DeleteChat { jid: String },
     ClearChat { jid: String },
     Start { phone: String },
+    /// Finds theme extensions on Open VSX, by words, name or link.
+    ThemeSearch { text: String },
+    ThemeInstall { id: String },
+    /// Reads a .vsix package or a theme file.
+    ThemeImport { path: String },
     Relink,
     Logout,
 }

@@ -79,7 +79,7 @@ fn help(style: Style, p: &Pal) -> El {
         let mut list = col().w_full().gap(2.0).child(text(*group).font(ty::BADGE).color(p.accent).pb(4.0));
         for (k, what) in *items {
             list = list.child(
-                row().w_full().h(28.0).gap(12.0).center_y()
+                row().w_full().h(27.0).gap(12.0).center_y()
                     .child(text(*what).font(ty::PREVIEW).color(p.text).grow(1.0).shrink().truncate())
                     .child(kbd(k, p)),
             );

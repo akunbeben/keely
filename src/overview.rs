@@ -76,7 +76,7 @@ pub fn view(s: &State, p: &Pal) -> El {
     let mut body = col().w_full().max_w(560.0).gap(28.0)
         .child(
             row().w_full().gap(16.0).center_y()
-                .child(icons::mark(p.accent, 52.0))
+                .child(icons::mark(p.accent, p.mark_ink, 52.0))
                 .child(col().gap(2.0)
                     .child(text(fmt::greeting()).font(ty::TITLE).color(p.text))
                     .child(text(fmt::today()).font(ty::BODY).color(p.muted))),

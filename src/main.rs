@@ -26,7 +26,9 @@ mod simple;
 mod composer;
 mod schedule;
 mod theme;
+mod themes;
 mod ui;
+mod vscode;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -166,6 +168,8 @@ pub struct State {
     pub when: TextEdit,
     /// The sidebar lists every scheduled message instead of the chats.
     pub sched_view: bool,
+    /// VS Code themes, and the sidebar's list of them.
+    pub themes: themes::Themes,
     /// Highlighted row of the scheduled list.
     pub sched_cursor: usize,
     /// Highlighted row of the overview shown with no chat open.
@@ -227,6 +231,7 @@ impl Default for State {
             sched_edit: None,
             when: TextEdit::default(),
             sched_view: false,
+            themes: themes::Themes::default(),
             sched_cursor: 0,
             ov_cursor: 0,
             phone: TextEdit::default(),
@@ -357,6 +362,7 @@ impl State {
 
     pub fn insert_search(&mut self, tx: &mut Tx) {
         self.sched_view = false;
+        self.themes.open = false;
         self.mode = Mode::Insert;
         self.pane = Pane::List;
         self.search.set_selection(0, self.search.text.len());
@@ -394,8 +400,13 @@ impl State {
         self.style = style;
         self.pending.clear();
         self.msel = None;
+        self.save_settings(tx);
+    }
+
+    fn save_settings(&mut self, tx: &mut Tx) {
+        let now = settings::Settings { style: self.style, theme: self.themes.active.clone() };
         if let Some(path) = &self.settings
-            && settings::save_style(path, style).is_err()
+            && settings::save(path, &now).is_err()
         {
             self.notify("Couldn't save the setting", tx);
         }
@@ -994,6 +1005,9 @@ impl State {
                 }
             }
             Event::Scheduled { items } => self.set_scheduled(items, tx),
+            Event::ThemeResults { query, items } => self.theme_results(query, items),
+            Event::ThemesAdded { themes } => self.themes_added(themes, tx),
+            Event::ThemeFailed { text } => self.theme_failed(text, tx),
             Event::Draft(req) => self.agent_draft(req, tx),
             Event::Error { text } => {
                 self.checking = false;
@@ -1260,6 +1274,77 @@ mod tests {
     }
 
     #[test]
+    fn themes_are_found_added_used_and_removed() {
+        let dir = std::env::temp_dir().join(format!("keely-themes-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        let theme = |id: &str, bg: &str| vscode::Theme { id: id.into(), name: id.into(), dark: true, colors: [("editor.background".to_owned(), bg.to_owned())].into() };
+        let mut rt = simple_app();
+        rt.update(|s, _| s.settings = Some(file.clone()));
+        rt.click("themes");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            s.themes.query.replace_text("night");
+            s.themes_enter(tx);
+            let found = themes::Found { id: "a.night".into(), name: "Night".into(), publisher: "a".into() };
+            s.apply(Event::ThemeResults { query: "night".into(), items: vec![found] }, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("theme-found/a.night");
+        // A lone theme is used at once. Of several, the user picks.
+        rt.update(|s, tx| {
+            s.apply(Event::ThemesAdded { themes: vec![theme("a.night/Night", "#101020")] }, tx);
+            assert_eq!(s.themes.active.as_deref(), Some("a.night/Night"));
+            s.apply(Event::ThemesAdded { themes: vec![theme("b.day/One", "#fff"), theme("b.day/Two", "#000")] }, tx);
+            assert_eq!(s.themes.active.as_deref(), Some("a.night/Night"));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("theme/b.day/One");
+        rt.update(|s, _| assert!(s.themes.palette().is_some_and(|p| !p.dark)));
+        // It all comes back after a restart.
+        let mut again = app();
+        again.update(|s, tx| {
+            s.settings = Some(file.clone());
+            s.load_themes(settings::load(&file).theme, tx);
+            assert_eq!((s.themes.active.as_deref(), s.themes.len()), (Some("b.day/One"), 5));
+        });
+        // Removing the one in use gives the app's own colours back, and Escape the chats.
+        rt.frame(1.0 / 60.0);
+        rt.click("theme/b.day/One/remove");
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| {
+            assert!(s.themes.active.is_none() && s.themes.palette().is_none() && s.themes.len() == 4);
+            assert!(!s.themes.open && s.is_open("1@s.whatsapp.net"));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vim_keys_work_in_the_theme_list() {
+        let mut rt = app();
+        let key = |c: &str| rune::Key::Text(c.into());
+        rt.update(|s, tx| {
+            s.chats = vec![Chat { jid: "1@s.whatsapp.net".into(), name: "Budi".into(), ..Default::default() }];
+            s.apply(Event::ThemesAdded { themes: vec![vscode::Theme { id: "a.b/C".into(), ..Default::default() }] }, tx);
+            s.themes.active = None;
+        });
+        press(&mut rt, key(" "));
+        press(&mut rt, key("c"));
+        press(&mut rt, key("j"));
+        press(&mut rt, key("l"));
+        rt.update(|s, _| assert!(s.themes.open && s.open.is_none() && s.themes.active.as_deref() == Some("a.b/C")));
+        // `s` archives a chat in the chat list. Here it must not reach the hidden one.
+        press(&mut rt, key("s"));
+        rt.update(|s, _| assert!(s.toast.is_none()));
+        press(&mut rt, key("x"));
+        rt.update(|s, _| assert!(s.themes.active.is_none() && s.themes.len() == 2));
+        press(&mut rt, key("/"));
+        rt.update(|_, tx| assert_eq!(tx.focused(), Some("theme-search")));
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(!s.themes.open));
+    }
+
+    #[test]
     fn a_link_in_a_message_opens_on_click() {
         let mut rt = simple_app();
         let (x, y) = rt.find("https://a.id").expect("the link is pressable");
@@ -1358,6 +1443,7 @@ fn start_bridge(handle: AppHandle<State>) {
         None => events.update(|s, _| {
             s.conn = Conn::Down;
             s.bridge = None;
+            s.themes_stopped();
         }),
     });
     handle.update(move |s, tx| match spawned {
@@ -1426,10 +1512,12 @@ fn main() {
     let handle = app.handle();
     notify::install(handle.clone());
     app.on_ready(move |_| {
-        handle.update(|s, _| {
+        handle.update(|s, tx| {
             let path = bridge::data_dir().join("settings.json");
-            s.style = settings::load_style(&path);
+            let saved = settings::load(&path);
             s.settings = Some(path);
+            s.style = saved.style;
+            s.load_themes(saved.theme, tx);
         });
         start_bridge(handle.clone());
     })

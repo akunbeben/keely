@@ -1,4 +1,5 @@
-//! Colours and type. One palette per appearance; views read them from `Pal`.
+//! Colours and type. Views read them from `Pal`: the app's own, one per appearance, or a
+//! VS Code theme's.
 
 use rune::color::oklch;
 use rune::tok::TextStyle;
@@ -7,6 +8,8 @@ use rune::Color;
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub dark: bool,
+    /// Differs between palettes, to redraw what was drawn with another.
+    pub key: u64,
     pub bg: Color,
     pub sidebar: Color,
     pub panel: Color,
@@ -28,12 +31,17 @@ pub struct Pal {
     pub chip: Color,
     pub scrim: Color,
     pub shadow: Color,
+    /// Behind a toast.
+    pub toast: Color,
+    /// The prompt in the app's mark, on white.
+    pub mark_ink: Color,
 }
 
 pub fn pal(dark: bool) -> Pal {
     if dark {
         Pal {
             dark,
+            key: dark as u64,
             bg: Color::srgb(0x0b1014),
             sidebar: Color::srgb(0x10171c),
             panel: Color::srgb(0x0c1317),
@@ -55,10 +63,13 @@ pub fn pal(dark: bool) -> Pal {
             chip: Color::srgb(0x18232a),
             scrim: Color::srgba(0x000000a0),
             shadow: Color::srgba(0x00000080),
+            toast: Color::srgb(0x26333b),
+            mark_ink: Color::srgb(0x0c8a52),
         }
     } else {
         Pal {
             dark,
+            key: dark as u64,
             bg: Color::srgb(0xeef1ef),
             sidebar: Color::srgb(0xffffff),
             panel: Color::srgb(0xf5f2ec),
@@ -80,6 +91,8 @@ pub fn pal(dark: bool) -> Pal {
             chip: Color::srgb(0xffffff),
             scrim: Color::srgba(0x0b141a66),
             shadow: Color::srgba(0x0b141a26),
+            toast: Color::srgb(0x1f2c33),
+            mark_ink: Color::srgb(0x0c8a52),
         }
     }
 }
