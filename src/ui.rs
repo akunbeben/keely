@@ -678,7 +678,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .child(messages)
         .child(el().w_full().h(1.0).fill(p.line))
         .child(tag_picker(s, p))
-        .child(attachments(s, p))
+        .child(crate::attach::tray(s, p))
         .child(crate::schedule::strip(s, p))
         .child(extra.unwrap_or_else(el))
         .child(crate::schedule::bar(s, p))
@@ -754,34 +754,6 @@ pub fn size_label(bytes: u64) -> String {
         b if b < 1 << 20 => format!("{} KB", (b + 1023) / 1024),
         b => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
     }
-}
-
-/// Files waiting to be sent, above the composer, each removable.
-fn attachments(s: &State, p: &Pal) -> El {
-    if s.attachments.is_empty() {
-        return el();
-    }
-    let mut tray = row().key("attachments").w_full().px(16.0).pt(10.0).gap(8.0).fill(p.header);
-    for (i, path) in s.attachments.iter().enumerate() {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        tray = tray.child(
-            row().key(format!("att/{i}")).h(34.0).pl(10.0).pr(4.0).gap(8.0).center_y().radius(8.0).fill(p.field).max_w(280.0)
-                .child(icons::doc(p.muted))
-                .child(text(name).font(ty::SMALL).color(p.text).truncate_middle().shrink())
-                .child(text(size_label(size)).font(ty::META).color(p.faint))
-                .child(
-                    el().key(format!("att-x/{i}")).role("button").label("Remove attachment").size(24.0, 24.0).radius(12.0).center().hover_fill(p.hover)
-                        .child(text("✕").font(ty::SMALL).color(p.muted))
-                        .on_press(move |s: &mut State| {
-                            if i < s.attachments.len() {
-                                s.attachments.remove(i);
-                            }
-                        }),
-                ),
-        );
-    }
-    tray
 }
 
 /// Chat `pos` of the list as shown.

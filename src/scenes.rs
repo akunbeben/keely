@@ -21,10 +21,20 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("forward", forward),
     ("scheduled-chats", scheduled_chats),
     ("drafted", drafted),
+    ("attached", attached),
 ];
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Files waiting to be sent: those in `KEELY_SCENE_FILES`, as a `PATH`-like list.
+fn attached(s: &mut State) {
+    chat(s);
+    s.reply = None;
+    if let Some(files) = std::env::var_os("KEELY_SCENE_FILES") {
+        s.attachments = std::env::split_paths(&files).collect();
+    }
 }
 
 /// A reply an agent drafted for a chat that isn't open.

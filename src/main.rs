@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod attach;
 mod bridge;
 #[cfg(target_os = "macos")]
 mod call;
@@ -101,6 +102,8 @@ pub struct State {
     /// A photo `yy` asked for, still decoding: it goes to the clipboard once ready.
     copying: Option<Image>,
     cache: Option<ImageCache>,
+    /// Asks for a frame from another thread.
+    waker: Option<rune::Waker>,
     /// Messages of the open chat in view, as the list reports them.
     pub msg_range: std::ops::Range<usize>,
     /// Photos of the open chat, by file path.
@@ -119,6 +122,8 @@ pub struct State {
     pub dialog: Option<Dialog>,
     /// Files waiting to be sent with the draft as caption.
     pub attachments: Vec<std::path::PathBuf>,
+    /// Their pictures, by file path.
+    thumbs: HashMap<std::path::PathBuf, attach::Thumb>,
     /// Videos and documents downloading because the user asked to open them.
     pub downloading: std::collections::HashSet<String>,
     /// The message the draft replies to.
@@ -183,6 +188,7 @@ impl Default for State {
             viewer: None,
             copying: None,
             cache: None,
+            waker: None,
             imgs: HashMap::new(),
             msg_range: 0..0,
             avatars: HashMap::new(),
@@ -197,6 +203,7 @@ impl Default for State {
             forward: None,
             picking: None,
             attachments: Vec::new(),
+            thumbs: HashMap::new(),
             downloading: std::collections::HashSet::new(),
             editing: None,
             archived_view: false,
@@ -549,6 +556,9 @@ impl State {
                 self.attachments.push(f.clone());
             }
         }
+        if let Some(last) = self.attachments.len().checked_sub(1) {
+            tx.scroll_into_view(format!("att/{last}"));
+        }
         self.insert_composer(tx);
     }
 
@@ -575,7 +585,7 @@ impl State {
         let (Some(open), Some(m)) = (&self.open, self.messages.get(idx)) else { return };
         if !m.file.is_empty() {
             let m = m.clone();
-            self.show_file(&m, tx);
+            self.show_file(&m.file, &m.line(), tx);
             return;
         }
         let (jid, id) = (open.jid.clone(), m.id.clone());
@@ -584,14 +594,15 @@ impl State {
         self.notify("Downloading…", tx);
     }
 
-    /// Shows the file of `m` in Quick Look on macOS, and in the system's app elsewhere.
-    fn show_file(&mut self, m: &Msg, tx: &mut Tx) {
+    /// Shows `file` under `title` in Quick Look on macOS, and in the system's app elsewhere.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn show_file(&mut self, file: &str, title: &str, tx: &mut Tx) {
         #[cfg(target_os = "macos")]
-        if !preview::show(&m.file, &m.line()) {
+        if !preview::show(file, title) {
             self.notify("Can't open the file", tx);
         }
         #[cfg(not(target_os = "macos"))]
-        self.open_in_app(&m.file, tx);
+        self.open_in_app(file, tx);
     }
 
     /// Opens a downloaded file in the system's app.
@@ -897,7 +908,7 @@ impl State {
                     Some(i) => {
                         // A file asked for shows once its download lands.
                         if !msg.file.is_empty() && self.messages[i].file.is_empty() && self.downloading.remove(&msg.id) {
-                            self.show_file(&msg, tx);
+                            self.show_file(&msg.file, &msg.line(), tx);
                         }
                         self.messages[i] = msg;
                     }
@@ -1061,6 +1072,47 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_file_previews_and_its_cross_only_removes_it() {
+        let mut rt = app();
+        rt.update(|s, tx| {
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
+            // Gone since it was attached: the press says so instead of opening anything.
+            s.attachments = vec!["/gone/a.jpg".into(), "/gone/b.pdf".into()];
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("att-x/0");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            assert_eq!(s.attachments, [std::path::PathBuf::from("/gone/b.pdf")]);
+            assert!(s.toast.is_none(), "removing a file also previewed it");
+        });
+        rt.click("att/0");
+        rt.update(|s, _| {
+            assert_eq!(s.toast.as_ref().map(|(t, _)| t.as_str()), Some("Can't open the file"));
+            assert_eq!(s.attachments.len(), 1);
+        });
+    }
+
+    #[test]
+    fn adding_files_shows_the_last_one() {
+        let mut rt = app();
+        let dir = std::env::temp_dir().join(format!("keely-tray-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = (0..20).map(|i| dir.join(format!("{i}.jpg"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, "").unwrap());
+        rt.update(|s, tx| s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.add_files(&files, tx));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let els = rt.elements();
+        let last = els.iter().find(|e| e.key.as_deref() == Some("att/19")).expect("the last file");
+        assert!(last.rect[0] + last.rect[2] <= 1080.0, "the last file is off screen at {:?}", last.rect);
+    }
+
+    #[test]
     fn a_forward_goes_through_the_composer() {
         let (budi, ana) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
         let mut rt = app();
@@ -1139,8 +1191,10 @@ mod tests {
 
 fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     s.sync_images();
+    s.sync_thumbs();
     let mut changed = s.finish_copy(tx);
     let ready = s.imgs.values().chain(s.avatars.values()).filter(|i| i.is_ready()).count()
+        + s.thumbs.values().filter(|t| t.image().is_some()).count()
         + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize;
     if ready != s.ready {
         s.ready = ready;
@@ -1218,7 +1272,10 @@ fn main() {
     rune::prewarm_gpu();
     let spec = AppSpec {
         poll: Some(poll),
-        setup: Some(|s: &mut State, waker| s.cache = Some(ImageCache::new(waker))),
+        setup: Some(|s: &mut State, waker| {
+            s.cache = Some(ImageCache::new(waker.clone()));
+            s.waker = Some(waker);
+        }),
         scenes: scenes::SCENES,
         min_size: Some((760.0, 520.0)),
         ..AppSpec::new("Keely", (1080.0, 720.0), State::default, ui::view)
