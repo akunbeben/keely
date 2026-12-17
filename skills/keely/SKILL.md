@@ -1,6 +1,6 @@
 ---
 name: keely
-description: Read, search, triage and answer the user's WhatsApp chats through the Keely MCP server. Use when the user asks about WhatsApp (WA) messages, who is waiting for a reply, what a person or group said, a summary of a chat, or wants a WhatsApp reply drafted, or a scheduled message added, changed or cancelled, even if they don't name Keely. Not for changing Keely's own code, or for other chat apps.
+description: Read, search, triage and answer the user's WhatsApp chats through the Keely MCP server. Use when the user asks about WhatsApp (WA) messages, who is waiting for a reply, what a person or group said, a summary of a chat, questions nobody answered, saved messages or reminders, or wants a WhatsApp reply drafted, a reminder set, or a scheduled message added, changed or cancelled, even if they don't name Keely. Not for changing Keely's own code, or for other chat apps.
 ---
 
 # Keely
@@ -39,9 +39,11 @@ Every tool that takes a chat wants its `jid`. Get it from `list_chats`, and neve
 
 ## Who needs a reply
 
-1. Call `list_chats` with `filter: "needs_reply"`.
+1. Call `list_chats` with `filter: "needs_reply"`. It matches Keely's Reply filter: chats the user marked as handled, or put aside until a reminder, are left out.
 2. Read each chat with `read_messages` before judging it. The filter is a heuristic, and the last message alone often misleads.
 3. Report who is waiting, what they want and since when, most urgent first. Leave out chats that turn out to need nothing.
+
+Two more filters help a review: `mentions` for chats where someone tagged the user or answered them in a group, and `unanswered` for questions the user asked a day or more ago that nobody answered. Each chat also says `muted` and `remind_at`.
 
 ## Read and summarize
 
@@ -53,6 +55,8 @@ Every tool that takes a chat wants its `jid`. Get it from `list_chats`, and neve
 - A voice message's text is only `[Voice message]`. Its content is unknown unless you can transcribe `file`.
 - The user's own messages have a `status`. In a group it stops at `delivered`, so it doesn't show who read the message.
 - In groups, `mentions_me` marks tags of the user. Older messages may lack it.
+- `reactions` lists the emoji under a message, with how many gave each and `mine` for the user's own.
+- `search_messages` with `kind: "link"` finds messages holding a web link.
 
 ## Draft a reply
 
@@ -91,9 +95,22 @@ In a group, `@Name` becomes a real tag when the user sends the draft. Use the na
 - An `unknown` message may have been sent. Don't schedule it again. Ask the user to check the chat and settle it in Keely.
 - Files, the reply and what a forward forwards can't be changed. Cancel the message and schedule a new one, if the user agrees.
 
+## Keep things for later
+
+`keep` changes what Keely keeps for the user alone. None of it reaches WhatsApp or their phone, so it's safe to use when they ask.
+
+- `remind` with `at` brings a chat back at that time. Add `message_id` to be reminded of one message instead: it's saved too. `clear_reminder` drops it.
+- `mark_handled`: the chat stops counting as waiting for a reply until someone writes again. Use it when the user says they dealt with a chat.
+- `mute` and `unmute` a chat's notifications. Tags of the user still ring in a muted chat.
+- `save` and `unsave` a message. `list_saved` shows what's saved, with `remind_at` for those with a reminder.
+
+Turn "tomorrow morning" into an RFC 3339 time with the user's offset, as for scheduling, and report the time you set.
+
 ## Organize chats
 
 `organize_chat` is there only when the user turned it on. It marks chats read or unread, archives and pins them, on the user's phone too. Use it only for the chats the user named. Reading a chat for a summary is no reason to mark it read.
+
+`react` is there only when the user turned it on. Everyone in the chat sees a reaction at once, so use it only for the exact emoji and message the user asked for. An empty `emoji` takes theirs back.
 
 ## Watch for new messages
 
@@ -105,6 +122,6 @@ To catch up on the past, use `list_chats` and `read_messages` instead.
 
 ## When a call fails
 
-- "Keely is not running": everything except reading chats and `list_scheduled` needs the app open. Give the user the text in your reply and ask them to open Keely.
+- "Keely is not running": everything except reading chats, `list_scheduled` and `list_saved` needs the app open. Give the user the text in your reply and ask them to open Keely.
 - `draft_reply` or `schedule_message` is missing: the connection is read-only. Give the text in your reply instead.
 - `after_cursor is ahead`: Keely's data was reset. Start again without a cursor, and say that messages in between may have been missed.

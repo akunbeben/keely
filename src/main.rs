@@ -1320,6 +1320,7 @@ impl State {
             Event::ThemesAdded { themes } => self.themes_added(themes, tx),
             Event::ThemeFailed { text } => self.theme_failed(text, tx),
             Event::Draft(req) => self.agent_draft(req, tx),
+            Event::Local(req) => self.agent_local(req, tx),
             Event::Error { text } => {
                 self.checking = false;
                 self.notify(text, tx);
@@ -2170,6 +2171,22 @@ mod tests {
         press(&mut rt, rune::Key::Down);
         press(&mut rt, rune::Key::Enter);
         rt.update(|s, _| assert!(s.is_open("1@s.whatsapp.net") && s.search.text.is_empty()));
+    }
+
+    #[test]
+    fn an_agent_keeps_a_reminder_through_the_bridge() {
+        let mut rt = vim_app();
+        // As the bridge writes it (agentlocal.go).
+        let line = r#"{"t":"local","op":"remind","jid":"2@s.whatsapp.net","name":"Ana","id":"m9","line":"cek invoice","ts":5,"at":4102444800,"req":"7"}"#;
+        let ev: Event = serde_json::from_str(line).expect("the bridge's event reads");
+        rt.update(|s, tx| {
+            s.apply(ev, tx);
+            let m = &s.local.saved[0];
+            assert_eq!((m.jid.as_str(), m.id.as_str(), m.line.as_str(), m.remind), ("2@s.whatsapp.net", "m9", "cek invoice", Some(4_102_444_800)));
+        });
+        // The answer goes back as the bridge reads it.
+        let done = serde_json::to_value(Command::LocalDone { id: "7".into(), error: String::new() }).unwrap();
+        assert_eq!(done, serde_json::json!({"c": "local_done", "id": "7", "error": ""}));
     }
 
     #[test]

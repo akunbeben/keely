@@ -8,7 +8,7 @@ use std::path::Path;
 use chrono::{DateTime, Datelike, Duration, Local as Tz, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::{Chat, Member};
+use crate::bridge::{Chat, LocalReq, Member};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -293,6 +293,39 @@ impl Local {
     }
 }
 
+impl Local {
+    /// Carries out an agent's request. `last_ts` is the time of the chat's last message, which
+    /// marking it as handled needs. The error is a sentence for the agent.
+    pub fn apply_agent(&mut self, r: &LocalReq, last_ts: Option<i64>) -> Result<(), String> {
+        let msg = || Saved { jid: r.jid.clone(), id: r.id.clone(), chat: r.name.clone(), line: r.line.clone(), ts: r.ts, remind: None };
+        let about_msg = !r.id.is_empty();
+        match r.op.as_str() {
+            "mute" | "unmute" => {
+                if self.muted(&r.jid) != (r.op == "mute") {
+                    self.toggle_mute(&r.jid);
+                }
+            }
+            "mark_handled" => {
+                let ts = last_ts.ok_or("That chat isn't in Keely's list yet")?;
+                self.handle(&Chat { jid: r.jid.clone(), last_ts: ts, ..Default::default() });
+            }
+            "remind" if about_msg => self.remind_saved(msg(), r.at),
+            "remind" => self.snooze(&r.jid, r.at),
+            "clear_reminder" if about_msg => self.cancel_reminder(&Reminder { jid: r.jid.clone(), id: Some(r.id.clone()), line: String::new(), at: 0, due: false }),
+            "clear_reminder" => {
+                self.snoozed.remove(&r.jid);
+            }
+            "save" | "unsave" if about_msg => {
+                if self.is_saved(&r.jid, &r.id) != (r.op == "save") {
+                    self.toggle_saved(msg());
+                }
+            }
+            op => return Err(format!("Keely can't {op} here")),
+        }
+        Ok(())
+    }
+}
+
 /// What a line typed in the composer asks of Keely, instead of being sent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Typed {
@@ -501,6 +534,32 @@ mod tests {
         assert!(l.is_saved("c", "m") && l.reminders(200).len() == 2, "the message stays saved");
         l.cancel_reminder(&all[0]);
         assert!(!l.snoozed.contains_key("b"));
+    }
+
+    #[test]
+    fn an_agent_sets_what_it_asks_for_whatever_was_there() {
+        let mut l = Local::default();
+        let req = |op: &str, id: &str, at: i64| LocalReq { op: op.into(), jid: "a".into(), id: id.into(), line: "cek".into(), at, ..Default::default() };
+        for _ in 0..2 {
+            l.apply_agent(&req("mute", "", 0), None).unwrap();
+        }
+        assert!(l.muted("a"), "mute twice stays muted");
+        l.apply_agent(&req("unmute", "", 0), None).unwrap();
+        assert!(!l.muted("a"));
+        l.apply_agent(&req("remind", "m", 500), None).unwrap();
+        l.apply_agent(&req("remind", "", 900), None).unwrap();
+        assert!(l.is_saved("a", "m") && l.saved[0].remind == Some(500) && l.snoozed["a"] == 900);
+        l.apply_agent(&req("clear_reminder", "m", 0), None).unwrap();
+        l.apply_agent(&req("clear_reminder", "", 0), None).unwrap();
+        assert!(l.saved[0].remind.is_none() && l.snoozed.is_empty() && l.is_saved("a", "m"));
+        l.apply_agent(&req("save", "m", 0), None).unwrap();
+        assert_eq!(l.saved.len(), 1, "save twice keeps one");
+        l.apply_agent(&req("unsave", "m", 0), None).unwrap();
+        assert!(l.saved.is_empty());
+        assert!(l.apply_agent(&req("mark_handled", "", 0), None).is_err(), "a chat Keely doesn't list");
+        l.apply_agent(&req("mark_handled", "", 0), Some(70)).unwrap();
+        assert_eq!(l.handled["a"], 70);
+        assert!(l.apply_agent(&req("delete", "", 0), None).is_err());
     }
 
     #[test]

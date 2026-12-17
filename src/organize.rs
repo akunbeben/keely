@@ -203,6 +203,19 @@ impl State {
         true
     }
 
+    /// Runs an agent's request to change what Keely keeps, and answers it.
+    pub fn agent_local(&mut self, req: crate::bridge::LocalReq, tx: &mut Tx) {
+        let last = self.chat(&req.jid).map(|c| c.last_ts);
+        let error = match self.local.apply_agent(&req, last) {
+            Ok(()) => {
+                self.organised(tx);
+                String::new()
+            }
+            Err(e) => e,
+        };
+        self.send(crate::bridge::Command::LocalDone { id: req.req, error });
+    }
+
     /// A message arrived that calls for the user by name, in a chat they aren't reading.
     pub fn mentioned(&mut self, jid: &str, tx: &mut Tx) {
         if self.local.mentioned.insert(jid.to_owned()) {

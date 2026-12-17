@@ -72,6 +72,10 @@ type Bridge struct {
 	draftMu   sync.Mutex
 	draftSeq  int
 	draftWait map[string]chan draftAnswer // draft events the UI hasn't answered, by id
+	// The data folder, where the app keeps local.json.
+	dataDir string
+	// Requests to change local.json that the UI hasn't answered, by id.
+	localWait map[string]chan string
 
 	testMembers []member // tests only: every group's members, in place of asking WhatsApp
 }
@@ -152,7 +156,7 @@ func run(data string) error {
 	}
 	b := &Bridge{ctx: ctx, log: log, container: container, store: st,
 		out: bufio.NewWriter(os.Stdout), dirty: make(chan struct{}, 1), schedWake: make(chan struct{}, 1),
-		mediaDir: mediaDir, schedDir: filepath.Join(data, "scheduled"), fetching: map[string]bool{}, failed: map[string]bool{}, sem: make(chan struct{}, 3),
+		dataDir: data, mediaDir: mediaDir, schedDir: filepath.Join(data, "scheduled"), fetching: map[string]bool{}, failed: map[string]bool{}, sem: make(chan struct{}, 3),
 		avatarQ: make(chan string, 4096), avatarQueued: map[string]bool{}, contactsStale: true}
 	b.importedLIDs, b.importedNames = st.Imported(ctx)
 	rules, rulesErr := loadReplyRules(data)

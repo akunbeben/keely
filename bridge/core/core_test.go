@@ -406,3 +406,37 @@ func TestTallyAndToggle(t *testing.T) {
 		t.Error("toggle")
 	}
 }
+
+// The same cases as local.rs: agents and the app must agree on who waits.
+func TestLocalAgreesWithTheApp(t *testing.T) {
+	const day = 86400
+	now := int64(100 * day)
+	c := Chat{JID: "a", LastTS: 100}
+	l := Local{}
+	if !l.Waiting(c, true, 200) {
+		t.Error("someone waits")
+	}
+	l.Handled = map[string]int64{"a": 100}
+	if l.Waiting(c, true, 200) || !l.Waiting(Chat{JID: "a", LastTS: 150}, true, 200) {
+		t.Error("handled until a newer message")
+	}
+	l = Local{Snoozed: map[string]int64{"a": 500}}
+	if l.Waiting(c, true, 400) || !l.Waiting(c, false, 500) {
+		t.Error("a snoozed chat hides, then its reminder makes it wait")
+	}
+	asked := func(ago int64, text string) Chat {
+		return Chat{JID: "b", LastFromMe: true, LastTS: now - ago, LastText: text}
+	}
+	l = Local{}
+	if !l.Unanswered(asked(2*day, "sudah dicek kah mas?"), now) || l.Unanswered(asked(3600, "sudah?"), now) ||
+		l.Unanswered(asked(2*day, "siap"), now) || l.Unanswered(asked(20*day, "sudah?"), now) {
+		t.Error("unanswered")
+	}
+	got := ParseLocal([]byte(`{"muted":["g"],"snoozed":{"a":9},"saved":[{"jid":"a","id":"m","line":"cek","ts":1,"remind":5}],"snippets":{"x":"y"}}`))
+	if !got.IsMuted("g") || got.RemindAt("a") != 9 || len(got.Saved) != 1 || *got.Saved[0].Remind != 5 {
+		t.Errorf("read %+v", got)
+	}
+	if l := ParseLocal([]byte("{")); l.IsMuted("g") || len(l.Saved) != 0 {
+		t.Error("a broken file is empty")
+	}
+}

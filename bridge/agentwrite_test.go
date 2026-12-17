@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -421,5 +422,121 @@ func TestOrganizeIsOptIn(t *testing.T) {
 	}
 	if _, err := call(t, b, "organize_chat", map[string]any{"jid": budi, "action": "archive"}); err == nil || err.Error() != "Not connected." {
 		t.Fatalf("offline archive: %v", err)
+	}
+}
+
+// Agents see chats as the app does: local.json decides who waits, what's muted and mentioned.
+func TestAgentSeesWhatKeelyKeeps(t *testing.T) {
+	b, _ := agentBridge(t)
+	b.dataDir = t.TempDir()
+	now := time.Now().Unix()
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(b.dataDir, "local.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(filter string) map[string]agentChat {
+		t.Helper()
+		res, err := call(t, b, "list_chats", map[string]any{"filter": filter})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chats []agentChat
+		_ = json.Unmarshal(res, &chats)
+		out := map[string]agentChat{}
+		for _, c := range chats {
+			out[c.JID] = c
+		}
+		return out
+	}
+	if waits := list("needs_reply"); len(waits) == 0 {
+		t.Fatal("someone should wait for a reply")
+	}
+	// Every chat marked handled since its last message: nobody waits any more.
+	handled := map[string]int64{budi: now, ibu: now, group: now}
+	body, _ := json.Marshal(map[string]any{"handled": handled, "muted": []string{group}, "mentioned": []string{ibu}, "snoozed": map[string]int64{budi: now + 3600},
+		"saved": []map[string]any{{"jid": budi, "id": "b2", "chat": "Budi", "line": "cek", "ts": now, "remind": now + 60}, {"jid": ibu, "id": "i1", "line": "x", "ts": now}}})
+	write(string(body))
+	if waits := list("needs_reply"); len(waits) != 0 {
+		t.Fatalf("handled chats still wait: %v", waits)
+	}
+	all := list("all")
+	if !all[group].Muted || all[budi].RemindAt == "" || !all[ibu].MentionsMe || all[budi].Muted {
+		t.Fatalf("marks: %+v", all)
+	}
+	if m := list("mentions"); len(m) != 1 || m[ibu].JID == "" {
+		t.Fatalf("mentions: %v", m)
+	}
+	// Saved messages, without the hidden chat's.
+	raw, _ := json.Marshal(map[string]any{})
+	res, err := b.agentCall(agentReq{Tool: "list_saved", Args: raw, Hide: []string{"Ibu"}}, false)
+	var saved []agentSaved
+	_ = json.Unmarshal(res, &saved)
+	if err != nil || len(saved) != 1 || saved[0].ID != "b2" || saved[0].RemindAt == "" {
+		t.Fatalf("saved: %s %v", res, err)
+	}
+}
+
+// keep asks the app, which owns local.json, and checks what it asks first.
+func TestAgentKeepAsksTheApp(t *testing.T) {
+	b, _ := agentBridge(t)
+	r, w := io.Pipe()
+	b.out.Reset(w)
+	t.Cleanup(func() { w.Close() })
+	var got []map[string]any
+	go func() {
+		for dec := json.NewDecoder(r); ; {
+			var ev map[string]any
+			if dec.Decode(&ev) != nil {
+				return
+			}
+			if ev["t"] == "local" {
+				got = append(got, ev)
+				b.localDone(command{ID: ev["req"].(string)})
+			}
+		}
+	}()
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	if _, err := call(t, b, "keep", map[string]any{"jid": budi, "action": "remind", "message_id": "b2", "at": at.Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	ev := got[0]
+	if ev["op"] != "remind" || ev["jid"] != budi || ev["id"] != "b2" || ev["line"] == "" || int64(ev["at"].(float64)) != at.Unix() {
+		t.Fatalf("event %v", ev)
+	}
+	for name, bad := range map[string]map[string]any{
+		"unknown action":  {"jid": budi, "action": "delete"},
+		"save without id": {"jid": budi, "action": "save"},
+		"past reminder":   {"jid": budi, "action": "remind", "at": time.Now().Add(-time.Hour).Format(time.RFC3339)},
+		"hidden chat":     {"jid": "nobody@s.whatsapp.net", "action": "mute"},
+		"unknown message": {"jid": budi, "action": "save", "message_id": "g1"},
+	} {
+		if _, err := call(t, b, "keep", bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("a refused call reached the app: %v", got)
+	}
+}
+
+func TestAgentReadsReactions(t *testing.T) {
+	b, _ := agentBridge(t)
+	if err := b.store.SetReaction(b.ctx, budi, "b2", core.Me, "👍", 1); err != nil {
+		t.Fatal(err)
+	}
+	res, err := call(t, b, "read_messages", map[string]any{"jid": budi})
+	if err != nil || !strings.Contains(string(res), `"reactions":[{"emoji":"👍","n":1,"mine":true}]`) {
+		t.Fatalf("%s %v", res, err)
+	}
+	// react is offered only with -react, and refused while the app is closed.
+	b.offline = true
+	if _, err := call(t, b, "react", map[string]any{"jid": budi, "message_id": "b2", "emoji": "👍"}); err != errAppClosed {
+		t.Fatalf("offline react: %v", err)
+	}
+	if slices.ContainsFunc((&mcpServer{}).tools(), func(t mcpTool) bool { return t.Name == "react" }) ||
+		!slices.ContainsFunc((&mcpServer{react: true}).tools(), func(t mcpTool) bool { return t.Name == "react" }) {
+		t.Fatal("react without -react")
 	}
 }

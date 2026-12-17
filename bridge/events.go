@@ -32,6 +32,8 @@ type command struct {
 	Files    []string `json:"files"`
 	// What the UI answers to a draft event (see draftAnswer).
 	Draft *draftAnswer `json:"draft"`
+	// What the UI answers to a local event: "" when done, else why not.
+	Error string `json:"error"`
 }
 
 func (b *Bridge) handle(c command) {
@@ -95,6 +97,8 @@ func (b *Bridge) handle(c command) {
 		}()
 	case "draft_done":
 		b.draftDone(c)
+	case "local_done":
+		b.localDone(c)
 	case "schedule", "schedule_forward", "schedule_update", "schedule_send", "schedule_cancel":
 		go b.scheduleCmd(c)
 	case "theme_search", "theme_install", "theme_import":

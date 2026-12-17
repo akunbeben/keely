@@ -39,7 +39,7 @@ Mutes, reminders, saved replies and quiet hours stay on this device, in `local.j
 claude mcp add keely -- "$HOME/Applications/Keely.app/Contents/MacOS/keely-bridge" mcp
 ```
 
-Add `-hide "Name,jid"` to keep chats from the agent, `-read-only` to refuse changes, or `-organize` to let it pin, archive and mark chats. The [keely skill](skills/keely/SKILL.md) teaches an agent to use the tools: `npx skills add akunbeben/keely --skill keely -g`.
+Add `-hide "Name,jid"` to keep chats from the agent, `-read-only` to refuse changes, `-organize` to let it pin, archive and mark chats, or `-react` to let it react to messages. The [keely skill](skills/keely/SKILL.md) teaches an agent to use the tools: `npx skills add akunbeben/keely --skill keely -g`.
 
 ## License
 

@@ -149,6 +149,23 @@ pub struct DraftReq {
     pub rev: String,
 }
 
+/// What an agent asks of local.json. `op` is mute, unmute, mark_handled, remind, clear_reminder,
+/// save or unsave; `id`, `line` and `ts` name a message when the op is about one.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LocalReq {
+    /// Answers it.
+    pub req: String,
+    pub op: String,
+    pub jid: String,
+    /// The chat's name.
+    pub name: String,
+    pub id: String,
+    pub line: String,
+    pub ts: i64,
+    pub at: i64,
+}
+
 /// The composer after a draft event, or the `error` that left it as it was.
 #[derive(Debug, Default, Serialize)]
 pub struct DraftAnswer {
@@ -270,6 +287,8 @@ pub enum Event {
     ThemeFailed { text: String },
     /// An AI agent reads or writes a chat's composer. `Command::DraftDone` answers it by `id`.
     Draft(DraftReq),
+    /// An AI agent changes what Keely keeps for the user alone. `Command::LocalDone` answers it.
+    Local(LocalReq),
     Error { text: String },
 }
 
@@ -306,6 +325,8 @@ pub enum Command {
     ScheduleCancel { id: String, on: bool },
     /// Answers draft event `id`.
     DraftDone { id: String, draft: DraftAnswer },
+    /// Answers local event `id`: `error` is "" when it was done.
+    LocalDone { id: String, error: String },
     Pin { jid: String, on: bool },
     Archive { jid: String, on: bool },
     /// `on`: mark read, else unread.

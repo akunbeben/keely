@@ -472,7 +472,7 @@ func TestAgentSocket(t *testing.T) {
 	if _, _, err := callAgentSocket(dir, true, agentReq{Tool: "list_chats"}); err != nil {
 		t.Fatalf("read-only read: %v", err)
 	}
-	for _, tool := range []string{"draft_reply", "schedule_message", "update_scheduled", "cancel_scheduled", "download_media", "start_chat", "organize_chat"} {
+	for _, tool := range []string{"draft_reply", "schedule_message", "update_scheduled", "cancel_scheduled", "download_media", "start_chat", "organize_chat", "keep", "react"} {
 		args, _ := json.Marshal(map[string]any{"jid": budi, "text": "x", "at": time.Now().Add(time.Hour).Format(time.RFC3339)})
 		if _, _, err := callAgentSocket(dir, true, agentReq{Tool: tool, Args: args}); err == nil || !strings.Contains(err.Error(), "read-only") {
 			t.Fatalf("read-only %s: %v", tool, err)
@@ -529,7 +529,7 @@ func TestMCPServer(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(lines[1]), &list)
-	if len(list.Result.Tools) != 14 {
+	if len(list.Result.Tools) != 16 {
 		t.Fatalf("tools: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], `"isError":false`) || got.Tool != "list_chats" || string(got.Args) != `{"filter":"unread"}` || got.Hide[0] != "Ibu" {
@@ -556,7 +556,7 @@ func TestMCPServer(t *testing.T) {
 			t.Fatalf("read-only server lists %s", tool.Name)
 		}
 	}
-	if len(list.Result.Tools) != 8 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
+	if len(list.Result.Tools) != 9 || !strings.Contains(lines[1], `"code":-32602`) || got.Tool != "" {
 		t.Fatalf("read-only: %s / %s, forwarded %+v", lines[0], lines[1], got)
 	}
 }

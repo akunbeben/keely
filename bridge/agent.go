@@ -178,7 +178,7 @@ func openOffline(data string) (*Bridge, func(), error) {
 	closeAll := func() { chatDB.Close(); sessionDB.Close() }
 	ctx := context.Background()
 	log := stderrLog{module: "mcp"}
-	b := &Bridge{ctx: ctx, log: log, store: &Store{chatDB}, offline: true, contactsStale: true}
+	b := &Bridge{ctx: ctx, log: log, store: &Store{chatDB}, offline: true, contactsStale: true, dataDir: data}
 	b.importedLIDs, b.importedNames = b.store.Imported(ctx)
 	if b.replyRules, err = loadReplyRules(data); err != nil {
 		log.Warnf("%v", err)
@@ -228,6 +228,12 @@ func (b *Bridge) agentCall(req agentReq, readOnly bool) (json.RawMessage, error)
 		res, err = b.agentStartChat(req)
 	case "organize_chat":
 		res, err = b.agentOrganize(req)
+	case "list_saved":
+		res, err = b.agentListSaved(req)
+	case "keep":
+		res, err = b.agentKeep(req)
+	case "react":
+		res, err = b.agentReact(req)
 	case "schedule_message":
 		res, err = b.agentSchedule(req)
 	default:
@@ -314,6 +320,14 @@ type agentChat struct {
 	NeedsReply   bool `json:"needs_reply,omitempty"`
 	Pinned       bool `json:"pinned,omitempty"`
 	Archived     bool `json:"archived,omitempty"`
+	// Kept by Keely alone, never on WhatsApp.
+	Muted bool `json:"muted,omitempty"`
+	// When the user asked to be reminded of the chat.
+	RemindAt string `json:"remind_at,omitempty"`
+	// Someone tagged the user, or answered them in a group, since they last opened it.
+	MentionsMe bool `json:"mentions_me,omitempty"`
+	// The user asked something a day or more ago and nobody answered.
+	Unanswered bool `json:"unanswered,omitempty"`
 }
 
 func (b *Bridge) agentListChats(req agentReq) (any, error) {
@@ -327,10 +341,12 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 		return nil, err
 	}
 	switch a.Filter {
-	case "", "all", "unread", "needs_reply":
+	case "", "all", "unread", "needs_reply", "mentions", "unanswered":
 	default:
-		return nil, fmt.Errorf("filter must be all, unread or needs_reply")
+		return nil, fmt.Errorf("filter must be all, unread, needs_reply, mentions or unanswered")
 	}
+	local := b.local()
+	now := time.Now().Unix()
 	chats, err := b.visibleChats(req.Hide)
 	if err != nil {
 		return nil, err
@@ -339,7 +355,11 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 	out := []agentChat{}
 	for _, c := range chats {
 		// A search finds archived chats too, as it does in the app.
-		if (a.Query != "" && !c.Matches(a.Query)) || (c.Archived && !a.Archived && a.Query == "") || (a.Filter == "unread" && c.Unread == 0 && !c.MarkedUnread) || (a.Filter == "needs_reply" && !c.NeedsReply) {
+		// Waiting follows the app's Reply filter: a chat marked as handled or put aside doesn't wait.
+		waits := local.Waiting(c, c.NeedsReply, now)
+		unanswered := local.Unanswered(c, now)
+		if (a.Query != "" && !c.Matches(a.Query)) || (c.Archived && !a.Archived && a.Query == "") || (a.Filter == "unread" && c.Unread == 0 && !c.MarkedUnread) ||
+			(a.Filter == "needs_reply" && !waits) || (a.Filter == "mentions" && !local.IsMentioned(c.JID)) || (a.Filter == "unanswered" && !unanswered) {
 			continue
 		}
 		if len(out) == limit {
@@ -347,7 +367,11 @@ func (b *Bridge) agentListChats(req agentReq) (any, error) {
 		}
 		out = append(out, agentChat{JID: c.JID, Name: c.Name, Group: strings.HasSuffix(c.JID, "@g.us"),
 			LastMessage: describe(c.LastKind, c.LastText, ""), LastFromMe: c.LastFromMe, LastSender: c.LastSender,
-			LastAt: stamp(c.LastTS), Unread: c.Unread, MarkedUnread: c.MarkedUnread, NeedsReply: c.NeedsReply, Pinned: c.Pinned, Archived: c.Archived})
+			LastAt: stamp(c.LastTS), Unread: c.Unread, MarkedUnread: c.MarkedUnread, NeedsReply: waits, Pinned: c.Pinned, Archived: c.Archived,
+			Muted: local.IsMuted(c.JID), MentionsMe: local.IsMentioned(c.JID), Unanswered: unanswered})
+		if at := local.RemindAt(c.JID); at != 0 {
+			out[len(out)-1].RemindAt = stamp(at)
+		}
 	}
 	return out, nil
 }
@@ -379,13 +403,15 @@ type agentMsg struct {
 	Forwarded   bool     `json:"forwarded,omitempty"`
 	// How far the user's own message got: pending, sent, delivered, read or failed.
 	Status string `json:"status,omitempty"`
+	// The emoji under it, the most given first; mine marks the user's own.
+	Reactions []core.Reaction `json:"reactions,omitempty"`
 }
 
 var statusNames = map[int]string{core.StatusFailed: "failed", core.StatusPending: "pending", core.StatusSent: "sent", core.StatusDelivered: "delivered", core.StatusRead: "read"}
 
 func (b *Bridge) toAgentMsg(c Chat, m Msg) agentMsg {
 	a := agentMsg{ID: m.ID, At: stamp(m.TS), FromMe: m.FromMe, Text: describe(m.Kind, m.Text, m.Caption), Kind: m.Kind,
-		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, MentionJIDs: m.MentionJIDs, Edited: m.Edited, Forwarded: m.Forwarded}
+		QuoteID: m.QuoteID, QuoteText: m.QuoteText, Mentions: m.Mentions, MentionJIDs: m.MentionJIDs, Edited: m.Edited, Forwarded: m.Forwarded, Reactions: m.Reactions}
 	me := b.account()
 	a.MentionsMe = slices.ContainsFunc(m.MentionJIDs, func(j string) bool { return me.Is(core.User(j)) })
 	switch {
@@ -699,7 +725,7 @@ type found struct {
 }
 
 // searchKinds are the kinds a search can ask for; text is a message without media.
-var searchKinds = []string{"text", core.KindImage, core.KindVideo, core.KindDocument, core.KindAudio, core.KindSticker, core.KindCall}
+var searchKinds = []string{"text", "link", core.KindImage, core.KindVideo, core.KindDocument, core.KindAudio, core.KindSticker, core.KindCall}
 
 // searchFilter says which messages Search returns. Empty fields don't filter.
 type searchFilter struct {
@@ -730,6 +756,8 @@ func (s *Store) Search(ctx context.Context, f searchFilter, limit int, visible f
 	}
 	if f.kind == "text" {
 		and(`kind = ''`)
+	} else if f.kind == "link" {
+		and(`kind = '' AND (text LIKE '%http://%' OR text LIKE '%https://%')`)
 	} else if f.kind != "" {
 		and(`kind = ?`, f.kind)
 	}
