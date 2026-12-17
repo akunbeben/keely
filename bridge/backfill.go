@@ -43,3 +43,19 @@ func (s *Store) audioLengths(ctx context.Context) error {
 	}
 	return s.SetMeta(ctx, "audio_lengths", "1")
 }
+
+// quoteColons rewrites, once, the quotes of media stored as "Photo · caption" to the
+// "Photo: caption" the app shows now.
+func (s *Store) quoteColons(ctx context.Context) error {
+	if s.Meta(ctx, "quote_colons") != "" {
+		return nil
+	}
+	for _, label := range []string{"Photo", "Video", "Document"} {
+		old := label + " · "
+		if _, err := s.db.ExecContext(ctx, `UPDATE messages SET quote_text = ? || substr(quote_text, ?) WHERE quote_text LIKE ?`,
+			label+": ", len([]rune(old))+1, old+"%"); err != nil {
+			return err
+		}
+	}
+	return s.SetMeta(ctx, "quote_colons", "1")
+}

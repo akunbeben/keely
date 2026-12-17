@@ -151,7 +151,7 @@ impl Scheduled {
         let text = self.text.replace('\n', " ");
         match (&self.forward, text.is_empty()) {
             (Some(m), true) => format!("↪ {}", m.line()),
-            (Some(m), false) => format!("↪ {} · {text}", m.line()),
+            (Some(m), false) => format!("↪ {}, {text}", m.line()),
             (None, false) => text,
             (None, true) => self.files.first().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         }
@@ -235,7 +235,7 @@ impl State {
             Some(e) => {
                 self.send(Command::ScheduleUpdate { id: e.id, jid, text, reply, mentions, files, at });
                 self.restore_composer(e.before);
-                self.notify(format!("Schedule changed · {}", fmt::when(at)), tx);
+                self.notify(format!("Schedule changed: {}", fmt::when(at)), tx);
             }
             None => {
                 self.send(match forward {
@@ -627,7 +627,7 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
 pub fn overview_row(s: &State, m: &Scheduled, cursor: bool, p: &Pal) -> El {
     let alert = m.needs_check();
     let preview = m.preview();
-    let label = m.state_label().map(|l| format!("{l} · ")).unwrap_or_default();
+    let label = m.state_label().map(|l| format!("{l}: ")).unwrap_or_default();
     let line2 = text(format!("{label}{preview}")).font(ty::PREVIEW).color(if alert { p.danger } else { p.muted }).truncate().grow(1.0).shrink();
     let name = s.chat(&m.jid).map_or(m.jid.as_str(), |c| c.name.as_str());
     let when = text(fmt::when(m.at)).font(ty::META).color(if alert { p.danger } else { p.accent });

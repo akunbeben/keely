@@ -318,7 +318,7 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
                     (None, Some(c)) => c.last_text.clone(),
                     (None, None) => String::new(),
                 };
-                let tail = reminder_badge(r.due, r.at, now, p);
+                let tail = reminder_badge(r.due, r.at, now, 0.0, p);
                 let key = format!("remind/{}/{}", r.jid, r.id.as_deref().unwrap_or(""));
                 rows = rows.child(item(key, i, cursor, lead, name, line, String::new(), tail, s, p));
             }
@@ -359,10 +359,11 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
 }
 
 /// A reminder's own badge: its time, or filled once it's due.
-pub fn reminder_badge(due: bool, at: i64, now: i64, p: &Pal) -> El {
+pub fn reminder_badge(due: bool, at: i64, now: i64, ring: f32, p: &Pal) -> El {
     let (fill, fg, label) = if due { (p.accent, p.on_accent, "Reminder".to_owned()) } else { (p.accent.alpha(0.14), p.accent, short_when(at, now)) };
+    // A bell that just came due swings a few times.
     row().h(20.0).px(7.0).gap(4.0).center_y().radius(10.0).fill(fill)
-        .child(icons::bell(fg).size(12.0, 12.0))
+        .child(icons::bell(fg).size(12.0, 12.0).rotate(ring))
         .child(text(label).font(ty::BADGE).color(fg).nowrap())
 }
 

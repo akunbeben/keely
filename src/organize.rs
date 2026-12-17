@@ -9,7 +9,9 @@ use crate::local::{self, Filter, Held, Typed};
 use crate::{Pane, State, format};
 
 /// How long a sent message waits, so it can be taken back.
-const UNDO_FOR: Duration = Duration::from_secs(5);
+pub const UNDO_FOR: Duration = Duration::from_secs(5);
+/// How often the bar of a held message redraws while it runs down.
+const HELD_FRAME: Duration = Duration::from_millis(33);
 
 /// The hour of the day now, for the quiet hours.
 pub fn hour() -> u32 {
@@ -82,7 +84,7 @@ impl State {
         for m in self.local.take_due_saved(t) {
             let name = self.chat(&m.jid).map_or(format::name(&m.chat, self.sensor), |c| format::name(&c.name, self.sensor));
             crate::notify::remind(&m.jid, &name);
-            self.notify(format!("Reminder · {name}"), tx);
+            self.notify(format!("Reminder: {name}"), tx);
             self.save_local(tx);
         }
         let due: Vec<String> = self.local.snoozed.iter().filter(|(_, at)| **at <= t && **at >= self.next_due.unwrap_or(t)).map(|(j, _)| j.clone()).collect();
@@ -91,7 +93,7 @@ impl State {
             if !self.focused || !self.is_open(&jid) {
                 crate::notify::remind(&jid, &name);
             }
-            self.notify(format!("Reminder · {name}"), tx);
+            self.notify(format!("Reminder: {name}"), tx);
         }
         self.local_rev += 1;
         self.watch_reminders(tx);
@@ -236,8 +238,11 @@ impl State {
 
     /// Runs each frame: the held message goes once its moment has passed.
     pub fn tick_held(&mut self, tx: &mut Tx) -> bool {
-        if self.held.as_ref().is_none_or(|(_, at)| Instant::now() < *at) {
-            return false;
+        let Some((_, at)) = &self.held else { return false };
+        if Instant::now() < *at {
+            // The bar under the held message runs down: a frame at a time, for these 5 seconds only.
+            tx.wake_after(HELD_FRAME);
+            return true;
         }
         self.flush_held(tx);
         true

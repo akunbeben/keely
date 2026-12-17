@@ -85,13 +85,16 @@ func TestEnglishLabels(t *testing.T) {
 	for _, m := range old {
 		st.Insert(ctx, "1@s.whatsapp.net", m)
 	}
-	db.Exec(`DELETE FROM meta WHERE k = 'labels'`)
+	db.Exec(`DELETE FROM meta WHERE k IN ('labels', 'quote_colons')`)
 	if err := st.englishLabels(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.quoteColons(ctx); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]string{
 		"c1": "Missed video call|", "c2": "Voice call|No answer", "v": "[Voice message]|",
-		"k": "[Contact] Sari|", "q": "ok|Photo · invoice", "t": "Panggilan suara|",
+		"k": "[Contact] Sari|", "q": "ok|Photo: invoice", "t": "Panggilan suara|",
 	}
 	for id, w := range want {
 		var text, other string

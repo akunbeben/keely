@@ -115,7 +115,7 @@ fn status_pill(s: &State, p: &Pal) -> El {
         .h(22.0)
         .radius(11.0)
         .fill(p.field)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(color))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(color.alpha(if s.moving().connecting { s.wait_pulse(0.25) } else { 1.0 })))
         .child(text(label).font(ty::SMALL).color(p.muted))
 }
 
@@ -254,7 +254,13 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .radius(10.0)
             .fill(p.field)
             .child(icons::search(p.faint))
-            .child(field),
+            .child(field)
+            // Messages are being searched: a segment runs along the field's foot.
+            .child(if s.moving().searching {
+                el().pin(None, None, Some(1.0), Some(10.0)).w(SIDEBAR - 24.0 - 20.0).child(crate::motion::running_bar("searching", s.motion_t(), p))
+            } else {
+                el()
+            }),
     );
 
     let search = if s.themes.open { crate::themes::search(s, p) } else { search };
@@ -282,7 +288,8 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     } else if visible.is_empty() && !s.extras().is_empty() {
         col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(crate::find::rows(s, p))
     } else if visible.is_empty() && !s.archived_view {
-        let note = if crate::format::typed_number(&s.search.text).is_some() {
+        // While messages are still being searched, nothing is said yet.
+        let note = if crate::format::typed_number(&s.search.text).is_some() || s.moving().searching {
             ""
         } else if !s.search.text.trim().is_empty() {
             "No matching chats"
@@ -330,7 +337,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     let draft = s.drafts.get(&c.jid).and_then(|d| d.preview());
                     // The keyboard cursor shows its row, as the selected message does in a chat.
                     let hidden = !cursor && !s.revealed(&format!("chat/{}", c.jid));
-                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), s.asking_chat(&c.jid), marks(s, c, now), &pal)
+                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), s.asking_chat(&c.jid), marks(s, c, now), s.motion_t(), &pal)
                 },
             )
             .on_visible_rows(|s: &mut State, range| {
@@ -535,10 +542,19 @@ pub struct Marks {
     pub due: bool,
     /// Someone called for the user by name in it.
     pub mention: bool,
+    /// Its reminder's bell, in thousandths of a radian while it rings.
+    pub ring: i16,
+}
+
+/// How far chat `jid`'s reminder bell swings now: it rings for a moment once due.
+fn ring_of(s: &State, jid: &str) -> i16 {
+    let Some(at) = s.local.snoozed.get(jid) else { return 0 };
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) - *at as f64;
+    (crate::motion::ring_angle(since as f32) * 1000.0) as i16
 }
 
 fn marks(s: &State, c: &Chat, now: i64) -> Marks {
-    Marks { muted: s.local.muted(&c.jid), waiting: s.local.waiting(c, now), later: s.local.snoozed_until(&c.jid, now), due: s.local.due(&c.jid, now), mention: s.local.mentioned.contains(&c.jid) }
+    Marks { muted: s.local.muted(&c.jid), waiting: s.local.waiting(c, now), later: s.local.snoozed_until(&c.jid, now), due: s.local.due(&c.jid, now), mention: s.local.mentioned.contains(&c.jid), ring: ring_of(s, &c.jid) }
 }
 
 /// The list's filters under the search, on one line, each with how many chats it shows.
@@ -582,7 +598,7 @@ pub fn is_group(jid: &str) -> bool {
 }
 
 fn typing_label(name: &str, sensor: bool) -> String {
-    if name.is_empty() { "typing…".to_owned() } else { format!("{} is typing…", format::name(name, sensor)) }
+    if name.is_empty() { "typing".to_owned() } else { format!("{} is typing", format::name(name, sensor)) }
 }
 
 /// Whether chat `jid` has scheduled messages: `Some(true)` when one needs a look.
@@ -593,12 +609,14 @@ fn sched_mark(s: &State, jid: &str) -> Option<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, simple: bool, asking: Option<&crate::ask::Ask>, marks: Marks, p: &Pal) -> El {
+fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, simple: bool, asking: Option<&crate::ask::Ask>, marks: Marks, clock: std::time::Duration, p: &Pal) -> El {
+    // Only a row that moves redraws as the clock runs.
+    let step = if typing.is_some() || marks.ring != 0 { (clock.as_millis() / 33) as u64 } else { 0 };
     let pic_ready = pic.is_some_and(rune::Image::is_ready);
     let jid = c.jid.clone();
     memo(
         format!("chat/{}", c.jid),
-        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.key, hidden, sensor, sched, simple, crate::ask::code(asking), marks)),
+        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.key, hidden, sensor, sched, simple, (crate::ask::code(asking), marks, step))),
         || {
             let unread = c.unread > 0 || c.marked_unread;
             let name = format::name(&c.name, sensor);
@@ -606,7 +624,7 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
             // The menu button takes the time's place under the pointer.
             let stamp = if simple { stamp.group_opacity(1.0, 0.0) } else { stamp };
             let line2 = match (typing, draft) {
-                (Some(who), _) => text(typing_label(who, sensor)).font(ty::PREVIEW).color(p.accent).truncate().grow(1.0),
+                (Some(who), _) => crate::motion::typing(typing_label(who, sensor), clock, p.accent, ty::PREVIEW).grow(1.0).shrink(),
                 (None, Some(d)) => row().grow(1.0).shrink().gap(4.0).center_y()
                     .child(text("Draft:").font(ty::PREVIEW).color(p.accent))
                     .child(text(d.replace('\n', " ")).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink()),
@@ -622,9 +640,9 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
             }
             if asking.is_none() {
                 if let Some(at) = marks.later {
-                    bottom = bottom.child(crate::shelf::reminder_badge(false, at, crate::organize::now(), p));
+                    bottom = bottom.child(crate::shelf::reminder_badge(false, at, crate::organize::now(), 0.0, p));
                 } else if marks.due {
-                    bottom = bottom.child(crate::shelf::reminder_badge(true, 0, 0, p));
+                    bottom = bottom.child(crate::shelf::reminder_badge(true, 0, 0, marks.ring as f32 / 1000.0, p));
                 } else if marks.waiting && !unread {
                     bottom = bottom.child(text("Reply").font(ty::BADGE).color(p.accent).px(6.0).py(1.0).radius(8.0).border(1.0, p.accent.alpha(0.45)).nowrap());
                 }
@@ -716,7 +734,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     // The number under the name, unless the name is the number.
     let phone = open.jid.strip_suffix("@s.whatsapp.net").map(|u| format!("+{u}")).filter(|ph| format::phone(ph) != format::phone(&open.name)).map(|ph| format::name(&ph, s.sensor));
     let sub = if let Some((who, _)) = s.typing.get(&open.jid) {
-        text(typing_label(who, s.sensor)).font(ty::SMALL).color(p.accent)
+        crate::motion::typing(typing_label(who, s.sensor), s.motion_t(), p.accent, ty::SMALL)
     } else if is_group(&open.jid) {
         text(members_line(s.members.get(&open.jid).map_or(&[][..], Vec::as_slice), s.sensor)).font(ty::SMALL).color(p.faint).truncate()
     } else {
@@ -966,7 +984,13 @@ fn members_line(members: &[crate::bridge::Member], sensor: bool) -> String {
 
 /// The message just sent in this chat, for the moment it can still be taken back.
 fn held_strip(s: &State, p: &Pal) -> El {
-    let Some((h, _)) = s.held.as_ref().filter(|(h, _)| s.is_open(&h.jid)) else { return el() };
+    let Some((h, at)) = s.held.as_ref().filter(|(h, _)| s.is_open(&h.jid)) else { return el() };
+    // What's left of the moment to take it back, as a bar that runs down to sending.
+    let left = at.saturating_duration_since(std::time::Instant::now()).as_secs_f32() / crate::organize::UNDO_FOR.as_secs_f32();
+    let left = left.clamp(0.0, 1.0);
+    let bar = row().key("held-bar").w_full().h(3.0).radius(1.5).fill(p.accent.alpha(0.15)).clip_rounded(1.5)
+        .child(el().grow(left).h_full().fill(p.accent))
+        .child(el().grow(1.0 - left).h_full());
     let line = text(h.text.replace('\n', " ")).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
     let mut undo = row().key("undo-send").role("button").label("Undo send").h(26.0).pl(10.0).pr(6.0).gap(6.0).center_y().radius(8.0).fill(p.text.alpha(0.1)).hover_fill(p.text.alpha(0.16))
         .child(text("Undo").font(ty::SMALL).color(p.text).nowrap())
@@ -977,11 +1001,13 @@ fn held_strip(s: &State, p: &Pal) -> El {
         undo = undo.child(kbd_on("u", p.text));
     }
     row().key("held").w_full().px(16.0).pt(10.0).fill(p.header).child(
-        row().w_full().px(12.0).py(6.0).gap(10.0).center_y().radius(10.0).fill(p.field)
-            .child(icons::send(p.faint).size(14.0, 14.0))
-            .child(text("Sending").font(ty::SMALL).color(p.accent).nowrap())
-            .child(if s.sensor { line.blur(5.0) } else { line })
-            .child(undo),
+        col().w_full().px(12.0).pt(6.0).pb(5.0).gap(5.0).radius(10.0).fill(p.field)
+            .child(row().w_full().gap(10.0).center_y()
+                .child(icons::send(p.faint).size(14.0, 14.0))
+                .child(text("Sending").font(ty::SMALL).color(p.accent).nowrap())
+                .child(if s.sensor { line.blur(5.0) } else { line })
+                .child(undo))
+            .child(bar),
     )
 }
 
@@ -1035,8 +1061,32 @@ fn snippet_picker(s: &State, p: &Pal) -> El {
     list
 }
 
-/// Time, "Edited" and delivery ticks, as the corner of a bubble shows them.
+/// What moves on a bubble: its flash, and the breath of a download or a send that waits. Each
+/// is stored in steps, so a still bubble keeps its memo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Stir {
+    flash: u8,
+    /// 100 at rest; lower while the pulse dims it.
+    wait: u8,
+    fetching: bool,
+}
+
+impl Stir {
+    fn flash(self) -> f32 {
+        self.flash as f32 / 100.0
+    }
+    fn wait(self) -> f32 {
+        self.wait as f32 / 100.0
+    }
+}
+
+/// Time, "Edited" and delivery ticks, as the corner of a bubble shows them. `wait` dims the
+/// clock of a message still going out.
 fn meta(m: &Msg, color: Color, p: &Pal) -> (El, f32) {
+    meta_with(m, color, 1.0, p)
+}
+
+fn meta_with(m: &Msg, color: Color, wait: f32, p: &Pal) -> (El, f32) {
     let mut r = row().gap(4.0).center_y();
     let mut w = 34.0;
     if m.edited {
@@ -1045,7 +1095,9 @@ fn meta(m: &Msg, color: Color, p: &Pal) -> (El, f32) {
     }
     r = r.child(text(fmt::clock(m.ts)).font(ty::META).color(color));
     if m.from_me && !m.is_event() {
-        r = r.child(icons::status(m.status, p, color));
+        // A new status pops in: the ticks change with a small scale.
+        let tick = el().key(format!("tick/{}/{}", m.id, m.status)).opacity(wait).child(icons::status(m.status, p, color)).transition(Transition::scale(0.6));
+        r = r.child(tick);
         w += 22.0;
     }
     (r, w)
@@ -1145,7 +1197,10 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let voice = if m.is_audio() { (s.voice_progress(&m.id), s.downloading.contains(&m.id)) } else { (None, false) };
     // Saved to come back to, and picked to act on with others.
     let kept = (s.open.as_ref().is_some_and(|o| s.local.is_saved(&o.jid, &m.id)), s.marks.contains(&m.id));
-    row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, p));
+    let fetching = s.downloading.contains(&m.id);
+    let waits = fetching || s.pends(m, crate::organize::now());
+    let stir = Stir { flash: (s.flash_of(&m.id) * 100.0) as u8, wait: if waits { (s.wait_pulse(0.35) * 100.0) as u8 } else { 100 }, fetching };
+    row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, stir, p));
     // The question about this message sits right under it, on its side.
     if let Some(a) = asking {
         let answers = crate::ask::buttons(a, !s.style.is_simple(), p);
@@ -1213,13 +1268,15 @@ pub fn peek(s: &mut State, key: &str, on: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), p: &Pal) -> El {
+fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), stir: Stir, p: &Pal) -> El {
     let ready = photo.is_some_and(|(_, r)| r);
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, asking, voice, kept))),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, asking, voice, kept, stir))),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
+            // A flash lights the bubble, then fades back.
+            let fill = if stir.flash > 0 { fill.mix(p.accent, 0.32 * stir.flash()) } else { fill };
             let r = 10.0;
             let corners = match (m.from_me, joined) {
                 (true, false) => [r, 3.0, r, r],
@@ -1296,9 +1353,13 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                     if let Some((img, true)) = photo {
                         pic = pic.pixels_fit(img.pixels(), SurfaceFit::Fill);
                     }
-                    let badge = if m.file.is_empty() { format!("↓ {}", size_label(m.size)) } else { "▶".to_owned() };
+                    let badge = match (m.file.is_empty(), stir.fetching) {
+                        (true, true) => crate::motion::fetching(&format!("Downloading {}", size_label(m.size)), std::time::Duration::ZERO, Color::WHITE, Color::srgba(0x00000099)).opacity(0.55 + 0.45 * stir.wait()),
+                        (true, false) => text(format!("↓ {}", size_label(m.size))).font(ty::NAME).color(Color::WHITE).px(14.0).py(8.0).radius(18.0).fill(Color::srgba(0x00000099)),
+                        (false, _) => text("▶").font(ty::NAME).color(Color::WHITE).px(14.0).py(8.0).radius(18.0).fill(Color::srgba(0x00000099)),
+                    };
                     pic = pic
-                        .child(text(badge).font(ty::NAME).color(Color::WHITE).px(14.0).py(8.0).radius(18.0).fill(Color::srgba(0x00000099)))
+                        .child(badge)
                         .on_press(move |s: &mut State, tx: &mut Tx| s.view_file(idx, tx));
                     if m.text.is_empty() {
                         let (mt, _) = meta(m, Color::WHITE, p);
@@ -1313,14 +1374,14 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 }
                 "document" => {
                     let ext = std::path::Path::new(&m.text).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-                    let detail = [size_label(m.size), ext].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let detail = [size_label(m.size), ext].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
                     let card = row().key(format!("doc/{}", m.id)).w(300.0).max_w_full().px(10.0).py(10.0).gap(10.0).center_y().radius(8.0)
                         .fill(p.bubble_text.alpha(0.07)).cursor(rune::Cursor::Pointer)
                         .child(icons::doc(p.bubble_text.alpha(0.7)).size(28.0, 28.0))
                         .child(col().grow(1.0).shrink().gap(2.0)
                             .child(text(m.text.clone()).font(ty::BODY).color(p.bubble_text).truncate_middle())
                             .child(text(detail).font(ty::META).color(p.bubble_text.alpha(0.55))))
-                        .child(text(if m.file.is_empty() { "↓" } else { "" }).font(ty::NAME).color(p.bubble_text.alpha(0.6)))
+                        .child(text(if m.file.is_empty() { "↓" } else { "" }).font(ty::NAME).color(p.bubble_text.alpha(0.6 * stir.wait())))
                         .on_press(move |s: &mut State, tx: &mut Tx| s.view_file(idx, tx));
                     b = b.fill(fill).padding(4.0).child(card);
                     let caption = Msg { text: m.caption.clone(), ..m.clone() };
@@ -1362,7 +1423,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 }
             }
             if pinned_meta {
-                let (mt, _) = meta(m, meta_color, p);
+                let (mt, _) = meta_with(m, meta_color, stir.wait(), p);
                 b = b.child(el().pin(None, None, Some(8.0), Some(5.0)).child(mt));
             }
             if m.kind != "sticker" {
@@ -1401,7 +1462,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                     let emoji = r.emoji.clone();
                     let label = if r.n > 1 { format!("{} {}", r.emoji, r.n) } else { r.emoji.clone() };
                     chips = chips.child(
-                        row().key(format!("react/{}/{}", m.id, r.emoji)).role("button").label(format!("Reaction {}", r.emoji)).h(24.0).px(7.0).center_y().radius(12.0)
+                        row().key(format!("react/{}/{}/{}", m.id, r.emoji, r.n)).transition(Transition::scale(0.7)).role("button").label(format!("Reaction {}", r.emoji)).h(24.0).px(7.0).center_y().radius(12.0)
                             .fill(if r.mine { p.selected } else { p.chip })
                             .border(1.0, if r.mine { p.accent.alpha(0.6) } else { p.line })
                             .child(text(label).font(ty::SMALL).color(p.text).nowrap())
@@ -1427,7 +1488,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 side = side.child(el().size(18.0, 18.0).radius(9.0).center().fill(p.tick_read).child(text("✓").font(ty::BADGE).color(Color::WHITE)));
             }
             if saved {
-                side = side.child(icons::bookmark(p.accent).size(15.0, 15.0));
+                side = side.child(el().key(format!("kept/{}", m.id)).child(icons::bookmark(p.accent).size(15.0, 15.0)).transition(Transition::scale(0.4)));
             }
             let side = if marked || saved { side } else { el() };
             if m.from_me { line.justify_end().child(side).child(b) } else { line.child(b).child(side) }
@@ -1460,7 +1521,7 @@ fn viewer(s: &State, p: &Pal, leading: f32, trailing: f32) -> El {
             row().w_full().h(BAR).pl(24.0 + leading).pr(24.0 + trailing).gap(12.0).center_y().window_drag()
                 .child(col().grow(1.0).gap(2.0)
                     .child(text(who).font(ty::NAME).color(Color::WHITE))
-                    .child(text(format!("{} · {}", fmt::day(m.ts).map(fmt::day_label).unwrap_or_default(), fmt::clock(m.ts))).font(ty::SMALL).color(Color::srgba(0xffffff99))))
+                    .child(text(format!("{}, {}", fmt::day(m.ts).map(fmt::day_label).unwrap_or_default(), fmt::clock(m.ts))).font(ty::SMALL).color(Color::srgba(0xffffff99))))
                 .child(
                     row().key("viewer-prev").role("button").label("Previous photo").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y()
                         .hover_fill(Color::srgba(0xffffff1a)).no_window_drag()

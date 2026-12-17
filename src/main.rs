@@ -18,6 +18,7 @@ mod keys;
 mod local;
 mod login;
 mod menus;
+mod motion;
 mod notify;
 mod organize;
 mod overview;
@@ -127,6 +128,16 @@ pub struct State {
     waker: Option<rune::Waker>,
     /// Messages of the open chat in view, as the list reports them.
     pub msg_range: std::ops::Range<usize>,
+    /// When the app started: every motion's clock.
+    pub epoch: Instant,
+    /// The message flashed, and when.
+    pub flash: Option<(String, Instant)>,
+    /// When the connection state last changed.
+    pub conn_since: Instant,
+    /// When the search text last changed.
+    pub search_since: Option<Instant>,
+    /// Something moved last frame: one more draws it at rest.
+    pub was_moving: bool,
     /// Rows of the chat list in view, as the list reports them.
     pub list_range: std::ops::Range<usize>,
     /// Photos of the open chat already asked of the bridge, by message id.
@@ -268,6 +279,11 @@ impl Default for State {
             fetch_asked: std::collections::HashSet::new(),
             msg_range: 0..0,
             list_range: 0..0,
+            epoch: Instant::now(),
+            flash: None,
+            conn_since: Instant::now(),
+            search_since: None,
+            was_moving: false,
             avatars: HashMap::new(),
             ready: 0,
             open: None,
@@ -464,7 +480,7 @@ impl State {
                 self.unread_pending = if peek { c.unread } else { std::mem::take(&mut c.unread) };
             }
             self.chats_rev += 1;
-            tx.set_title(format!("{} · Keely", format::name(&name, self.sensor)));
+            tx.set_title(format!("{} – Keely", format::name(&name, self.sensor)));
             if !peek {
                 notify::clear(&jid);
                 self.chat_seen(&jid, tx);
@@ -834,8 +850,9 @@ impl State {
         }
         let (jid, id) = (open.jid.clone(), m.id.clone());
         self.downloading.insert(id.clone());
+        // Its badge breathes until the file is there.
         self.send(Command::Download { jid, id });
-        self.notify("Downloading…", tx);
+        tx.wake_after(Duration::from_millis(33));
     }
 
     /// Shows `file` under `title` in Quick Look on macOS, and in the system's app elsewhere.
@@ -860,7 +877,7 @@ impl State {
         self.sensor = !self.sensor;
         self.peek = None;
         if let Some(o) = &self.open {
-            tx.set_title(format!("{} · Keely", format::name(&o.name, self.sensor)));
+            tx.set_title(format!("{} – Keely", format::name(&o.name, self.sensor)));
         }
         self.notify(if self.sensor { "Sensor on" } else { "Sensor off" }, tx);
     }
@@ -919,8 +936,10 @@ impl State {
             && !m.text.is_empty()
             && !m.is_event()
         {
-            tx.copy(m.text.clone());
-            self.notify("Message copied", tx);
+            // The message flashes: what was copied shows where it is.
+            let (text, id) = (m.text.clone(), m.id.clone());
+            tx.copy(text);
+            self.flash(&id, tx);
         }
     }
 
@@ -1134,6 +1153,7 @@ impl State {
     fn apply(&mut self, ev: Event, tx: &mut Tx) {
         match ev {
             Event::State { state, qr, linked } => {
+                let was = std::mem::discriminant(&self.conn);
                 self.conn = match state.as_str() {
                     "qr" => match qr::Qr::encode(&qr) {
                         Some(code) => Conn::Qr(code),
@@ -1157,6 +1177,9 @@ impl State {
                 };
                 if !matches!(self.conn, Conn::Ready | Conn::Offline | Conn::Connecting) {
                     self.linked = false;
+                }
+                if std::mem::discriminant(&self.conn) != was {
+                    self.conn_since = Instant::now();
                 }
             }
             Event::Chats { chats } => {
@@ -2009,6 +2032,8 @@ mod tests {
             s.send_draft(tx);
             // It waits, and is on disk in case the app closes meanwhile.
             assert!(s.held.is_some() && s.local.outbox.len() == 1 && s.draft.text.is_empty());
+            // While it waits, frames keep coming so its bar runs down.
+            assert!(s.tick_held(tx) && s.held.is_some());
             assert!(s.undo_send(tx));
             assert!(s.draft.text == "halo" && s.held.is_none() && s.local.outbox.is_empty());
             // The next send lets the one before it go first.
@@ -2148,6 +2173,28 @@ mod tests {
     }
 
     #[test]
+    fn small_motions_show_and_then_stop() {
+        let mut rt = vim_app();
+        // A copy flashes its message instead of a toast, then the frames stop.
+        rt.update(|s, tx| {
+            s.msel = Some(0);
+            s.copy_text(tx);
+            assert!(s.toast.is_none() && s.flash_of("m1") > 0.9);
+            assert!(s.moving().flash);
+        });
+        std::thread::sleep(motion::FLASH_FOR);
+        rt.update(|s, tx| {
+            assert!(!s.moving().any());
+            assert!(s.tick_motion(tx), "one more frame draws it at rest");
+            assert!(!s.tick_motion(tx), "then none");
+        });
+        // A deleted message leaves with a fade, not at once.
+        rt.update(|s, tx| s.apply(Event::Deleted { jid: "1@s.whatsapp.net".into(), id: "m1".into() }, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.elements().iter().any(|e| e.exiting && e.key.as_deref() == Some("msg/m1")), "the bubble fades out");
+    }
+
+    #[test]
     fn only_pictures_near_the_view_are_decoded() {
         let mut rt = vim_app();
         rt.update(|s, _| {
@@ -2212,6 +2259,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed |= s.tick_voice(tx);
     changed |= s.tick_search();
     changed |= s.tick_held(tx);
+    changed |= s.tick_motion(tx);
     let ready = s.imgs.values().chain(s.avatars.values()).filter(|i| i.is_ready()).count()
         + s.thumbs.values().filter(|t| t.image().is_some()).count()
         + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize;

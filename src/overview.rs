@@ -123,7 +123,7 @@ pub fn view(s: &State, p: &Pal) -> El {
             chat_line(s, c, preview(c, true, s.sensor, p), badge, at_cursor(), p)
         }).collect();
         let chats = crate::fmt::count(ov.unread.len(), "chat", "chats");
-        let count = if total > 0 { format!("{chats} · {}", crate::fmt::count(total as usize, "message", "messages")) } else { chats };
+        let count = if total > 0 { format!("{chats}, {}", crate::fmt::count(total as usize, "message", "messages")) } else { chats };
         body = body.child(section("Unread", count, p.accent, rows, p));
     }
     if !ov.waiting.is_empty() {

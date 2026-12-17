@@ -140,7 +140,7 @@ func (f Facts) tag(m *Msg, tagged []string) {
 
 // QuoteText is the line a reply shows of the message it answers.
 func QuoteText(m Msg) string {
-	label := func(name string) string { return strings.TrimSuffix(name+" · "+m.Text, " · ") }
+	label := func(name string) string { return strings.TrimSuffix(name+": "+m.Text, ": ") }
 	switch m.Kind {
 	case KindImage:
 		return label("Photo")

@@ -119,6 +119,9 @@ func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
 	if err := st.audioLengths(ctx); err != nil {
 		return nil, err
 	}
+	if err := st.quoteColons(ctx); err != nil {
+		return nil, err
+	}
 	if err := st.arrivalOrder(ctx); err != nil {
 		return nil, err
 	}

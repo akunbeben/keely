@@ -105,6 +105,7 @@ impl State {
     /// starts once typing pauses.
     pub fn search_changed(&mut self, tx: &mut Tx) {
         self.cursor = 0;
+        self.search_since = Some(Instant::now());
         self.search_due = Some(Instant::now() + SEARCH_AFTER);
         tx.wake_after(SEARCH_AFTER);
         if self.contacts.is_empty() {
@@ -181,8 +182,10 @@ impl State {
             self.normal(Pane::Chat, tx);
             self.msel = Some(i);
         }
-        if let Some(m) = self.messages.get(i) {
-            tx.scroll_center_in_instant("messages", format!("row/{}", m.id));
+        if let Some(id) = self.messages.get(i).map(|m| m.id.clone()) {
+            tx.scroll_center_in_instant("messages", format!("row/{id}"));
+            // The eye finds it: it flashes once.
+            self.flash(&id, tx);
         }
     }
 

@@ -38,7 +38,30 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("gallery", gallery),
     ("followup", followup),
     ("react", react),
+    ("motion", motion),
 ];
+
+/// Everything that moves, caught mid-motion: a flash, a download, a send that waits, someone
+/// typing, a search under way and a reconnect.
+fn motion(s: &mut State) {
+    chat(s);
+    s.attachments.clear();
+    s.reply = None;
+    s.draft.clear();
+    s.mode = crate::Mode::Normal;
+    let n = s.messages.len();
+    s.flash = Some((s.messages[n - 3].id.clone(), std::time::Instant::now()));
+    s.downloading.insert("v1".into());
+    s.messages[n - 1].status = 0;
+    s.messages[n - 1].ts = now();
+    let open = s.chats[0].jid.clone();
+    s.typing.insert(open, (String::new(), std::time::Instant::now() + std::time::Duration::from_secs(10)));
+    s.search.replace_text("invoice");
+    s.search_since = Some(std::time::Instant::now());
+    s.conn = Conn::Connecting;
+    // Half a second into every motion, so each shows mid-way.
+    s.epoch = std::time::Instant::now() - std::time::Duration::from_millis(500);
+}
 
 /// Reminders on chats and messages, and the reaction choices over the selected message.
 fn react(s: &mut State) {
@@ -71,7 +94,7 @@ fn saved(s: &mut State) {
     let keep = |m: &Msg, remind| crate::local::Saved { jid: jid.clone(), id: m.id.clone(), chat: name.clone(), line: m.line(), ts: m.ts, remind };
     s.local.saved = vec![keep(&s.messages[n - 1], Some(t + 3 * 3600)), keep(&s.messages[n - 3], None)];
     s.marks = [s.messages[n - 2].id.clone(), s.messages[n - 3].id.clone()].into();
-    s.held = Some((crate::local::Held { jid: jid.clone(), text: "I'll send the summary after lunch".into(), ..Default::default() }, std::time::Instant::now() + std::time::Duration::from_secs(5)));
+    s.held = Some((crate::local::Held { jid: jid.clone(), text: "I'll send the summary after lunch".into(), ..Default::default() }, std::time::Instant::now() + std::time::Duration::from_millis(2000)));
     s.local.mentioned.insert(s.chats[1].jid.clone());
     s.local.quiet = Some((0, 24));
     s.local_rev += 1;

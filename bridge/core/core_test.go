@@ -113,7 +113,7 @@ func TestReceive(t *testing.T) {
 	got := Receive(in, facts, "")
 	want := Received{Do: Add, Chat: group, Msg: Msg{ID: "m1", TS: 5, Text: "@Benny @+62822 cek 100000000 @123456789", Sender: budi, SenderName: "Budi",
 		Mentions: []string{"Benny", "+62822"}, MentionJIDs: []string{"77700000@lid", "555000222@lid"},
-		QuoteID: "q1", QuoteText: "Photo · nota", QuoteFromMe: true}}
+		QuoteID: "q1", QuoteText: "Photo: nota", QuoteFromMe: true}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got  %+v\nwant %+v", got, want)
 	}
@@ -180,7 +180,7 @@ func TestCompose(t *testing.T) {
 			t.Errorf("wire %v: %+v", f, o)
 		}
 		m := o.Msg
-		if m.QuoteID != "q1" || m.QuoteText != "Video · demo" || m.QuoteName != "Ana" || !slices.Equal(m.Mentions, []string{"Ana"}) || !m.FromMe || m.Status != StatusPending {
+		if m.QuoteID != "q1" || m.QuoteText != "Video: demo" || m.QuoteName != "Ana" || !slices.Equal(m.Mentions, []string{"Ana"}) || !m.FromMe || m.Status != StatusPending {
 			t.Errorf("shown %v: %+v", f, m)
 		}
 		switch {
