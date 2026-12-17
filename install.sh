@@ -33,7 +33,7 @@ Darwin)
   <key>CFBundleExecutable</key><string>keely</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.2</string>
+  <key>CFBundleShortVersionString</key><string>0.2.3</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
