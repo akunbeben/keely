@@ -1684,16 +1684,20 @@ mod tests {
     #[test]
     fn plus_shows_the_reactions_above_the_message() {
         let mut rt = vim_app();
-        rt.update(|s, _| s.msel = Some(0));
+        rt.update(|s, _| s.msel = Some(1));
+        rt.frame(1.0 / 60.0);
+        let at = |rt: &rune::Runtime<State>, key: &str| rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let before = (at(&rt, "msg/m1"), at(&rt, "msg/m2"));
         press(&mut rt, key("+"));
         for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }
         let shows = |rt: &rune::Runtime<State>, key: &str| rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key));
         assert!(shows(&rt, "react-picker") && !shows(&rt, "which-key"), "the choices show in the chat, not the list");
-        let picker = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("react-picker")).unwrap().rect;
-        let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("msg/m1")).unwrap().rect;
+        let picker = at(&rt, "react-picker").unwrap();
+        let bubble = at(&rt, "msg/m2").unwrap();
         assert!(picker[1] + picker[3] <= bubble[1], "the picker sits above its message: {picker:?} {bubble:?}");
+        assert_eq!((at(&rt, "msg/m1"), at(&rt, "msg/m2")), before, "the picker floats: no message moved");
         press(&mut rt, rune::Key::Escape);
         assert!(!shows(&rt, "react-picker"));
     }

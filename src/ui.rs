@@ -33,6 +33,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let insets = cx.chrome_insets();
         root = root.child(viewer(s, &p, insets.leading, insets.trailing));
     }
+    root = root.child(react_picker(s, &p));
     if s.help_view {
         root = root.child(crate::help::view(s, &p));
     }
@@ -1121,25 +1122,6 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let voice = if m.is_audio() { (s.voice_progress(&m.id), s.downloading.contains(&m.id)) } else { (None, false) };
     // Saved to come back to, and picked to act on with others.
     let kept = (s.open.as_ref().is_some_and(|o| s.local.is_saved(&o.jid, &m.id)), s.marks.contains(&m.id));
-    // `+` waits for an emoji: the choices sit right above the message they go on.
-    if selected && s.pending.ends_with('+') {
-        let mut picker = row().key("react-picker").gap(4.0).padding(4.0).radius(16.0).fill(p.header).border(1.0, p.line).shadow(4.0, 14.0, p.shadow.alpha(0.3));
-        for (k, emoji) in crate::actions::REACTIONS {
-            let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
-            picker = picker.child(
-                row().key(format!("react-pick/{k}")).role("button").label(format!("React {emoji}")).h(32.0).px(8.0).gap(5.0).center_y().radius(12.0)
-                    .fill(if mine { p.selected } else { Color::TRANSPARENT }).hover_fill(p.hover)
-                    .child(text(emoji).font(ty::NAME).color(p.text))
-                    .child(kbd(k, p))
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        s.pending.clear();
-                        s.react(i, emoji, tx);
-                    }),
-            );
-        }
-        let line = row().w_full().pt(6.0).pl(if sender_pic.is_some() { SENDER_W } else { 0.0 }).child(picker.transition(Transition::offset(0.0, 6.0)));
-        row_el = row_el.child(if m.from_me { line.justify_end() } else { line });
-    }
     row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, p));
     // The question about this message sits right under it, on its side.
     if let Some(a) = asking {
@@ -1148,6 +1130,29 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
         row_el = row_el.child(if m.from_me { line.justify_end() } else { line });
     }
     row_el
+}
+
+/// While `+` waits for an emoji: the choices float over the chat, right above the selected
+/// message (below it when there's no room), so no message moves.
+fn react_picker(s: &State, p: &Pal) -> El {
+    let browsing = s.mode == Mode::Normal && s.pane == Pane::Chat;
+    let Some((i, m)) = s.msel.filter(|_| browsing && s.pending.ends_with('+')).and_then(|i| s.messages.get(i).map(|m| (i, m))) else { return el() };
+    let mut picker = row().key("react-picker").gap(4.0).padding(4.0).radius(16.0).fill(p.header).border(1.0, p.line).shadow(6.0, 18.0, p.shadow.alpha(0.35));
+    for (k, emoji) in crate::actions::REACTIONS {
+        let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+        picker = picker.child(
+            row().key(format!("react-pick/{k}")).role("button").label(format!("React {emoji}")).h(32.0).px(8.0).gap(5.0).center_y().radius(12.0)
+                .fill(if mine { p.selected } else { Color::TRANSPARENT }).hover_fill(p.hover)
+                .child(text(emoji).font(ty::NAME).color(p.text))
+                .child(kbd(k, p))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.pending.clear();
+                    s.react(i, emoji, tx);
+                }),
+        );
+    }
+    let align = if m.from_me { rune::Align::End } else { rune::Align::Start };
+    picker.anchored(format!("msg/{}", m.id), rune::Side::Top, align, 6.0).transition(Transition::opacity())
 }
 
 /// The quoted message at the top of a reply, with a bar in the sender's colour. Pressing it
