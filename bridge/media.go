@@ -12,19 +12,9 @@ import (
 	"keely/bridge/core"
 )
 
-// mediaPath names a media file for a message. IDs come from the network, so only safe
-// characters reach the file name.
+// mediaPath names a media file for a message.
 func (b *Bridge) mediaPath(chat, id, ext string) string {
-	safe := func(s string) string {
-		return strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
-				return r
-			}
-			return '_'
-		}, s)
-	}
-	user, _, _ := strings.Cut(chat, "@")
-	return filepath.Join(b.mediaDir, safe(user)+"_"+safe(id)+ext)
+	return filepath.Join(b.mediaDir, core.MediaName(chat, id)+ext)
 }
 
 // saveThumb writes the preview a photo carries, so the bubble shows something before the
@@ -126,14 +116,23 @@ func (b *Bridge) fetch(chat, id string) {
 		default:
 			return
 		}
-		data, err := cli.Download(b.ctx, dm)
+		// Straight to disk: a video can be larger than this process's whole heap.
+		path := b.mediaPath(chat, id, ext)
+		part, err := os.OpenFile(path+".part", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
-			b.log.Warnf("download %s: %v", id, err)
+			b.log.Warnf("save %s: %v", id, err)
 			return
 		}
-		path := b.mediaPath(chat, id, ext)
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			b.log.Warnf("save %s: %v", id, err)
+		err = cli.DownloadToFile(b.ctx, dm, part)
+		if cerr := part.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Rename(path+".part", path)
+		}
+		if err != nil {
+			_ = os.Remove(path + ".part")
+			b.log.Warnf("download %s: %v", id, err)
 			return
 		}
 		ok = true

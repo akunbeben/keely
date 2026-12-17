@@ -58,11 +58,11 @@ type Bridge struct {
 	// All contacts, read once and again only after a contact or name change.
 	contacts      map[types.JID]types.ContactInfo
 	contactsStale bool
-	imported      bool // wacli import and tag fixes ran this run
-	// From wacli's archive: LID user to phone number, and phone number to name.
-	wacliLIDs  map[string]string
-	wacliNames map[string]string
-	lastChats  [32]byte // hash of the last chat list sent, to skip unchanged ones
+	tagsFixed     bool // tag fixes ran this run
+	// From an imported archive: LID user to phone number, and phone number to name.
+	importedLIDs  map[string]string
+	importedNames map[string]string
+	lastChats     [32]byte // hash of the last chat list sent, to skip unchanged ones
 
 	offline bool // opened read-only by `keely-bridge mcp` while the app is closed
 
@@ -87,6 +87,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
 		if err := runMCP(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "keely-bridge mcp:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-wacli" {
+		if err := runMigrate(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "keely-bridge migrate-wacli:", err)
 			os.Exit(1)
 		}
 		return
@@ -144,6 +151,7 @@ func run(data string) error {
 		out: bufio.NewWriter(os.Stdout), dirty: make(chan struct{}, 1), schedWake: make(chan struct{}, 1),
 		mediaDir: mediaDir, schedDir: filepath.Join(data, "scheduled"), fetching: map[string]bool{}, failed: map[string]bool{}, sem: make(chan struct{}, 3),
 		avatarQ: make(chan string, 4096), avatarQueued: map[string]bool{}, contactsStale: true}
+	b.importedLIDs, b.importedNames = st.Imported(ctx)
 	rules, rulesErr := loadReplyRules(data)
 	b.replyRules = rules
 	go b.avatarLoop()
@@ -260,15 +268,12 @@ func (b *Bridge) start() {
 	cli.AddEventHandler(b.onEvent)
 	b.mu.Lock()
 	b.cli = cli
-	first := !b.imported
-	b.imported = true
+	first := !b.tagsFixed
+	b.tagsFixed = true
 	b.mu.Unlock()
 	if first {
-		// The client's store knows LIDs and contact names, which imported tags need.
-		go func() {
-			b.importWacli()
-			b.fixMentions()
-		}()
+		// The client's store knows LIDs and contact names, which stored tags need.
+		go b.fixMentions()
 	}
 
 	if cli.Store.ID == nil {

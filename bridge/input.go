@@ -159,7 +159,7 @@ func (b *Bridge) facts(users ...string) core.Facts {
 	f := core.Facts{Me: b.account(), People: make(map[string]core.Person, len(users))}
 	cli := b.client()
 	b.mu.Lock()
-	lids, names := b.wacliLIDs, b.wacliNames
+	lids, names := b.importedLIDs, b.importedNames
 	b.mu.Unlock()
 	for _, u := range users {
 		if u == "" {

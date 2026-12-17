@@ -22,7 +22,7 @@ Scan the QR code from your phone: WhatsApp → Linked devices → Link a device.
 
 Session and chat history live in the app data folder (on macOS `~/Library/Application Support/keely`). Set `KEELY_DATA` to use another folder.
 
-If [wacli](https://wacli.sh) archives the same account (`~/.wacli`, or `KEELY_WACLI` pointing at its `wacli.db`), its history is imported at start: text is copied, media is read from wacli's folder, and the archive is opened read-only.
+To bring in a [wacli](https://wacli.sh) archive of the same account, quit Keely and run `keely-bridge migrate-wacli` (`-wacli` names the store, `~/.wacli` by default). It copies the messages and their media files into Keely's data folder, and only reads wacli's store. Keely doesn't use the store afterwards.
 
 ## AI agents
 

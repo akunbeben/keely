@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -14,40 +13,11 @@ import (
 	"keely/bridge/core"
 )
 
-// wacli (wacli.sh) keeps a WhatsApp archive of the same account in SQLite. Its messages fill in
-// history this device never received: text is copied (a few MB), media is used where wacli
-// keeps it, never copied. The archive is opened read-only and only new rows are read each start.
+// wacli (wacli.sh) keeps a WhatsApp archive of the same account in SQLite. `keely-bridge
+// migrate-wacli` copies it in once: messages here, then their media files (see migrate.go). The
+// archive is opened read-only, and a second run reads only rows added since the first.
 
-func wacliPath() string {
-	if p := os.Getenv("KEELY_WACLI"); p != "" {
-		return p
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".wacli", "wacli.db")
-}
-
-// importWacli copies messages added to wacli's archive since the last import.
-func (b *Bridge) importWacli() {
-	path := wacliPath()
-	if _, err := os.Stat(path); err != nil {
-		return
-	}
-	src, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
-	if err != nil {
-		return
-	}
-	defer src.Close()
-	n, err := b.importWacliFrom(src, filepath.Join(filepath.Dir(path), "session.db"))
-	if err != nil {
-		b.log.Warnf("wacli import: %v", err)
-		return
-	}
-	if n > 0 {
-		b.log.Infof("wacli import: %d messages", n)
-		b.markDirty()
-	}
-}
-
+// importWacliFrom copies messages added to wacli's archive since the last import.
 func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 	since, _ := strconv.ParseInt(b.store.Meta(b.ctx, "wacli_rowid"), 10, 64)
 	// wacli writes "(message)" for kinds it can't read; earlier imports kept that placeholder.
@@ -79,7 +49,7 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 		crows.Close()
 	}
 	b.mu.Lock()
-	b.wacliLIDs, b.wacliNames = lids, names
+	b.importedLIDs, b.importedNames = lids, names
 	b.mu.Unlock()
 	b.retagImported(src, chatOfFn(lids))
 	own := b.account()
@@ -183,6 +153,9 @@ func (b *Bridge) importWacliFrom(src *sql.DB, sessionPath string) (int, error) {
 		}
 		names.Close()
 	}
+	if err := saveImported(b.ctx, tx, lids, names); err != nil {
+		return imported, err
+	}
 	if _, err := tx.ExecContext(b.ctx, `INSERT INTO meta (k, v) VALUES ('wacli_rowid', ?)
 		ON CONFLICT (k) DO UPDATE SET v = excluded.v`, fmt.Sprint(last)); err != nil {
 		return imported, err
@@ -195,7 +168,7 @@ func attachSession(b *Bridge, src *sql.DB, path string) bool {
 	if _, err := os.Stat(path); err != nil {
 		return false
 	}
-	_, err := src.ExecContext(b.ctx, `ATTACH DATABASE ? AS sess`, "file:"+path+"?mode=ro")
+	_, err := src.ExecContext(b.ctx, `ATTACH DATABASE ? AS sess`, readOnlyURI(b.ctx, path))
 	return err == nil
 }
 

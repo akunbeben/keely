@@ -85,6 +85,9 @@ var migrations = []string{
 	`ALTER TABLE scheduled ADD COLUMN forward_media BLOB`,
 	// When an agent started the chat: it shows in the list before its first message.
 	`ALTER TABLE chats ADD COLUMN started INTEGER NOT NULL DEFAULT 0`,
+	// What an imported archive knew about people: the phone number behind a LID, and names.
+	`CREATE TABLE IF NOT EXISTS imported_lids (lid TEXT PRIMARY KEY, phone TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS imported_names (phone TEXT PRIMARY KEY, name TEXT NOT NULL)`,
 }
 
 func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
@@ -617,8 +620,44 @@ func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 func (s *Store) Clear(ctx context.Context) error {
 	// The arrival counter keeps counting, so a cursor from before never skips the messages that follow.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM messages; DELETE FROM chats; DELETE FROM meta WHERE k != 'arrivals';
-		DELETE FROM scheduled; DELETE FROM arrivals;`)
+		DELETE FROM scheduled; DELETE FROM arrivals; DELETE FROM imported_lids; DELETE FROM imported_names;`)
 	return err
+}
+
+// Imported returns what an imported archive knew about people: LID user to phone number, and
+// phone number to name. Both are empty when nothing was imported.
+func (s *Store) Imported(ctx context.Context) (lids, names map[string]string) {
+	read := func(q string) map[string]string {
+		out := map[string]string{}
+		rows, err := s.db.QueryContext(ctx, q)
+		if err != nil {
+			return out
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k, v string
+			if rows.Scan(&k, &v) == nil {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return read(`SELECT lid, phone FROM imported_lids`), read(`SELECT phone, name FROM imported_names`)
+}
+
+// saveImported keeps an archive's people, as part of the import that read them.
+func saveImported(ctx context.Context, tx *sql.Tx, lids, names map[string]string) error {
+	for lid, phone := range lids {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO imported_lids (lid, phone) VALUES (?, ?)`, lid, phone); err != nil {
+			return err
+		}
+	}
+	for phone, name := range names {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO imported_names (phone, name) VALUES (?, ?)`, phone, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PutCall saves a call, or updates it when a later record for the same call says more.

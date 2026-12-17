@@ -63,7 +63,7 @@ func (b *Bridge) dropMsg(chat, id string) {
 	b.markDirty()
 }
 
-// removeFiles deletes media files this app downloaded. Files elsewhere (wacli's archive) stay.
+// removeFiles deletes media files in the media folder. Files elsewhere stay.
 func (b *Bridge) removeFiles(files []string) {
 	for _, f := range files {
 		if strings.HasPrefix(f, b.mediaDir+string(os.PathSeparator)) {

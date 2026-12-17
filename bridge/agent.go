@@ -179,6 +179,7 @@ func openOffline(data string) (*Bridge, func(), error) {
 	ctx := context.Background()
 	log := stderrLog{module: "mcp"}
 	b := &Bridge{ctx: ctx, log: log, store: &Store{chatDB}, offline: true, contactsStale: true}
+	b.importedLIDs, b.importedNames = b.store.Imported(ctx)
 	if b.replyRules, err = loadReplyRules(data); err != nil {
 		log.Warnf("%v", err)
 	}

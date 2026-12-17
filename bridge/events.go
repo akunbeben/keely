@@ -62,7 +62,7 @@ func (b *Bridge) handle(c command) {
 	case "send_file":
 		go b.sendFile(c)
 	case "download":
-		// Videos and documents download when asked: they can be large.
+		// Large videos and documents download when asked (see core.AutoFetchMax).
 		b.mu.Lock()
 		delete(b.failed, c.JID+"/"+c.ID)
 		b.mu.Unlock()
@@ -282,12 +282,49 @@ func (b *Bridge) reset() {
 	b.cli = nil
 	b.open = ""
 	b.mu.Unlock()
+	b.wipe()
+	b.start()
+}
+
+// wipe deletes the archive: every chat, message and media file.
+func (b *Bridge) wipe() {
 	if err := b.store.Clear(b.ctx); err != nil {
 		b.log.Errorf("clear: %v", err)
 	}
+	b.mu.Lock()
+	b.importedLIDs, b.importedNames = nil, nil
+	b.mu.Unlock()
 	b.clearMedia()
 	b.markDirty()
+}
+
+// unlinked shows a fresh QR code after WhatsApp ended the link: the phone removed this device, or
+// stayed away too long. The archive stays, as no other copy of it may exist. It goes only when a
+// different account links (see claimArchive).
+func (b *Bridge) unlinked() {
+	b.mu.Lock()
+	b.cli = nil
+	b.mu.Unlock()
 	b.start()
+}
+
+// claimArchive ties the archive to the account that is linked. Another account's archive is
+// wiped first, so two accounts' chats never mix.
+func (b *Bridge) claimArchive(phone string) {
+	if phone == "" {
+		return
+	}
+	owner := b.store.Meta(b.ctx, "owner")
+	if owner == phone {
+		return
+	}
+	if !(core.Account{Phone: phone}).Owns(owner) {
+		b.log.Warnf("another account linked: clearing the previous account's archive")
+		b.wipe()
+	}
+	if err := b.store.SetMeta(b.ctx, "owner", phone); err != nil {
+		b.log.Errorf("archive owner: %v", err)
+	}
 }
 
 func (b *Bridge) onEvent(evt any) {
@@ -297,6 +334,7 @@ func (b *Bridge) onEvent(evt any) {
 		if cli == nil || cli.Store.ID == nil {
 			return
 		}
+		b.claimArchive(cli.Store.ID.User)
 		b.state("ready", nil)
 		b.wakeSchedule() // messages due while offline go now
 		b.mu.Lock()
@@ -312,8 +350,10 @@ func (b *Bridge) onEvent(evt any) {
 	case *events.StreamReplaced:
 		b.state("offline", nil)
 		b.fail("This session was opened on another device.")
+	case *events.PairSuccess:
+		b.claimArchive(e.ID.User)
 	case *events.LoggedOut:
-		go b.reset()
+		go b.unlinked()
 	case *events.Message:
 		b.onMessage(e, false)
 	case *events.HistorySync:

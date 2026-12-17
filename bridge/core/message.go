@@ -103,7 +103,7 @@ func Receive(in Incoming, f Facts, active string) Received {
 		}
 	}
 	f.tag(&m, in.Tagged)
-	r := Received{Do: Add, Chat: chat, Fetch: !in.History && (m.Kind == KindImage || m.Kind == KindSticker)}
+	r := Received{Do: Add, Chat: chat, Fetch: !in.History && m.AutoFetch()}
 	switch {
 	case in.FromMe && in.History:
 		m.Status = in.HistoryStatus
