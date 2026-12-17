@@ -77,7 +77,9 @@ type Bridge struct {
 }
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
+	// A 1 MiB page cache, half SQLite's default: the queries go through indexes, and two
+	// databases stay open for as long as the app runs.
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-1024)")
 	if err == nil {
 		db.SetMaxOpenConns(1)
 	}

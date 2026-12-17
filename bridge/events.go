@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"go.mau.fi/whatsmeow"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -373,6 +374,8 @@ func (b *Bridge) onEvent(evt any) {
 		b.contactsStale = true // a sync brings push names
 		b.mu.Unlock()
 		b.onHistory(e)
+		// A sync arrives in large pieces: give their memory back now rather than over minutes.
+		debug.FreeOSMemory()
 	case *events.Receipt:
 		b.onReceipt(e)
 	case *events.ChatPresence:
