@@ -47,6 +47,8 @@ impl Part {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shelf {
     Saved,
+    /// Every reminder, of chats and of messages.
+    Reminders,
     /// The gallery of chat `jid`.
     Gallery { jid: String, name: String, part: Part },
 }
@@ -64,6 +66,7 @@ impl State {
     pub fn shelf_len(&self) -> usize {
         match &self.shelf {
             Some(Shelf::Saved) => self.local.saved.len(),
+            Some(Shelf::Reminders) => self.local.reminders(crate::organize::now()).len(),
             Some(Shelf::Gallery { .. }) => self.gallery.len(),
             None => 0,
         }
@@ -85,6 +88,11 @@ impl State {
 
     pub fn toggle_saved_view(&mut self) {
         let next = (self.shelf != Some(Shelf::Saved)).then_some(Shelf::Saved);
+        self.show_shelf(next);
+    }
+
+    pub fn toggle_reminders_view(&mut self) {
+        let next = (self.shelf != Some(Shelf::Reminders)).then_some(Shelf::Reminders);
         self.show_shelf(next);
     }
 
@@ -132,16 +140,31 @@ impl State {
                 Some(m) => (jid.clone(), name.clone(), m.id.clone()),
                 None => return,
             },
+            Some(Shelf::Reminders) => match self.local.reminders(crate::organize::now()).get(i) {
+                Some(r) => (r.jid.clone(), String::new(), r.id.clone().unwrap_or_default()),
+                None => return,
+            },
             None => return,
         };
         self.shelf_cursor = i;
         let name = self.chats.iter().find(|c| c.jid == jid).map_or(name, |c| c.name.clone());
         self.open_chat(jid, name, false, tx);
-        self.jump_to(&id, tx);
+        if !id.is_empty() {
+            self.jump_to(&id, tx);
+        }
     }
 
     /// Lets go of the kept message under the cursor.
     pub fn unsave_row(&mut self, tx: &mut Tx) {
+        if self.shelf == Some(Shelf::Reminders) {
+            let all = self.local.reminders(crate::organize::now());
+            let Some(r) = all.get(self.shelf_cursor) else { return };
+            self.local.cancel_reminder(r);
+            self.shelf_cursor = self.shelf_cursor.min(all.len().saturating_sub(2));
+            self.organised(tx);
+            self.notify("Reminder removed", tx);
+            return;
+        }
         if self.shelf != Some(Shelf::Saved) || self.shelf_cursor >= self.local.saved.len() {
             return;
         }
@@ -170,6 +193,38 @@ impl State {
         let (open, m) = (self.open.as_ref()?, self.messages.get(idx)?);
         (!m.is_event()).then(|| Saved { jid: open.jid.clone(), id: m.id.clone(), chat: open.name.clone(), line: m.line(), ts: m.ts, remind: None })
     }
+}
+
+/// When a reminder goes, as short as a chat row allows: "19:00", "Fri 08:00", "24/12".
+pub fn short_when(at: i64, now: i64) -> String {
+    use chrono::TimeZone;
+    let (Some(t), Some(n)) = (chrono::Local.timestamp_opt(at, 0).single(), chrono::Local.timestamp_opt(now, 0).single()) else { return String::new() };
+    match (t.date_naive() - n.date_naive()).num_days() {
+        0 => t.format("%H:%M").to_string(),
+        1..=6 => t.format("%a %H:%M").to_string(),
+        _ => t.format("%d/%m").to_string(),
+    }
+}
+
+/// The row at the top of the chat list that opens the reminders, while there are any. Its badge
+/// counts them, and turns to the accent once one is due.
+pub fn reminders_row(s: &State, p: &Pal) -> El {
+    let all = s.local.reminders(crate::organize::now());
+    if all.is_empty() || s.archived_view || s.sched_view {
+        return el();
+    }
+    let due = all.iter().filter(|r| r.due).count();
+    let badge = if due > 0 {
+        el().min_w(20.0).h(20.0).px(6.0).radius(10.0).fill(p.accent).center().child(text(due.to_string()).font(ty::BADGE).color(p.on_accent))
+    } else {
+        text(all.len().to_string()).font(ty::META).color(p.accent)
+    };
+    row().key("reminders").role("button").label("Reminders").help(if s.style.is_simple() { "" } else { "Space Z" }).w_full().h(44.0).px(14.0).gap(14.0).center_y().radius(10.0)
+        .hover_fill(p.hover)
+        .child(icons::bell(p.accent))
+        .child(text("Reminders").font(ty::NAME).color(p.text).grow(1.0))
+        .child(badge)
+        .on_press(|s: &mut State| s.toggle_reminders_view())
 }
 
 /// The row at the top of the chat list that opens the kept messages, while there are any.
@@ -236,6 +291,27 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
                 rows = rows.child(note("Nothing saved"));
             }
         }
+        Shelf::Reminders => {
+            rows = rows.child(back("Back to chats", icons::bell(p.accent), p));
+            let now = crate::organize::now();
+            for (i, r) in s.local.reminders(now).into_iter().enumerate() {
+                let cursor = s.pane == Pane::List && i == s.shelf_cursor;
+                let chat = s.chats.iter().find(|c| c.jid == r.jid);
+                let name = format::name(chat.map_or(r.jid.as_str(), |c| c.name.as_str()), s.sensor);
+                let lead = avatar_pic(chat_pic(s, &r.jid).filter(|_| cursor || !s.sensor), &r.jid, &name, 40.0, p.dark);
+                let line = match (&r.id, chat) {
+                    (Some(_), _) => r.line.clone(),
+                    (None, Some(c)) => c.last_text.clone(),
+                    (None, None) => String::new(),
+                };
+                let tail = reminder_badge(r.due, r.at, now, p);
+                let key = format!("remind/{}/{}", r.jid, r.id.as_deref().unwrap_or(""));
+                rows = rows.child(item(key, i, cursor, lead, name, line, String::new(), tail, s, p));
+            }
+            if s.shelf_len() == 0 {
+                rows = rows.child(note("No reminders"));
+            }
+        }
         Shelf::Gallery { name, part, .. } => {
             rows = rows.child(back(&format::name(name, s.sensor), icons::camera(p.accent).size(18.0, 18.0), p));
             let mut chips = row().key("gallery-parts").role("tablist").w_full().px(6.0).pb(8.0).gap(6.0).center_y();
@@ -266,6 +342,14 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
         }
     }
     col().key("shelf-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0).reveal_selected(true).child(rows)
+}
+
+/// A reminder's own badge: its time, or filled once it's due.
+pub fn reminder_badge(due: bool, at: i64, now: i64, p: &Pal) -> El {
+    let (fill, fg, label) = if due { (p.accent, p.on_accent, "Reminder".to_owned()) } else { (p.accent.alpha(0.14), p.accent, short_when(at, now)) };
+    row().h(20.0).px(7.0).gap(4.0).center_y().radius(10.0).fill(fill)
+        .child(icons::bell(fg).size(12.0, 12.0))
+        .child(text(label).font(ty::BADGE).color(fg).nowrap())
 }
 
 #[cfg(test)]

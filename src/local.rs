@@ -260,6 +260,39 @@ impl Local {
     }
 }
 
+/// A reminder the user set: for a whole chat, or for one of its messages (`id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reminder {
+    pub jid: String,
+    pub id: Option<String>,
+    /// The message's line, or "" for a chat.
+    pub line: String,
+    pub at: i64,
+    /// Its time has come and the chat wasn't opened since.
+    pub due: bool,
+}
+
+impl Local {
+    /// Every reminder, the due ones first, then soonest first.
+    pub fn reminders(&self, now: i64) -> Vec<Reminder> {
+        let chats = self.snoozed.iter().map(|(jid, at)| Reminder { jid: jid.clone(), id: None, line: String::new(), at: *at, due: *at <= now });
+        let msgs = self.saved.iter().filter_map(|m| m.remind.map(|at| Reminder { jid: m.jid.clone(), id: Some(m.id.clone()), line: m.line.clone(), at, due: false }));
+        let mut all: Vec<Reminder> = chats.chain(msgs).collect();
+        all.sort_by_key(|r| (!r.due, r.at));
+        all
+    }
+
+    /// Drops a reminder. A message stays saved.
+    pub fn cancel_reminder(&mut self, r: &Reminder) {
+        match &r.id {
+            None => {
+                self.snoozed.remove(&r.jid);
+            }
+            Some(id) => self.saved.iter_mut().filter(|m| m.jid == r.jid && m.id == *id).for_each(|m| m.remind = None),
+        }
+    }
+}
+
 /// What a line typed in the composer asks of Keely, instead of being sent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Typed {
@@ -454,6 +487,20 @@ mod tests {
         assert_eq!(l.take_due_saved(500).len(), 1);
         assert!(l.take_due_saved(600).is_empty() && l.is_saved("a", "1"), "it stays kept after its reminder");
         assert!(!l.toggle_saved(m("1")) && l.saved.is_empty());
+    }
+
+    #[test]
+    fn reminders_list_the_due_first_and_cancel_alone() {
+        let mut l = Local::default();
+        l.snooze("a", 900);
+        l.snooze("b", 100);
+        l.remind_saved(Saved { jid: "c".into(), id: "m".into(), line: "cek".into(), ..Default::default() }, 500);
+        let all = l.reminders(200);
+        assert_eq!(all.iter().map(|r| (r.jid.as_str(), r.due)).collect::<Vec<_>>(), [("b", true), ("c", false), ("a", false)]);
+        l.cancel_reminder(&all[1]);
+        assert!(l.is_saved("c", "m") && l.reminders(200).len() == 2, "the message stays saved");
+        l.cancel_reminder(&all[0]);
+        assert!(!l.snoozed.contains_key("b"));
     }
 
     #[test]

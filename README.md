@@ -105,7 +105,7 @@ Prefer the mouse? Press `?`, or click `help` at the bottom of the chat list, and
 | `/` or `c` | Search chats, contacts and message text. Type a number with its country code to start a new chat |
 | `Tab` `⇧Tab` | Filter the chat list: All, Unread, Reply, Groups |
 | `yy`, `Space x` | Copy message, open its link |
-| `r` `e` `f`, `dd`, `+` | Reply, edit, forward, delete, react to the selected message |
+| `r` `e` `f`, `dd`, `+` | Reply, edit, forward, delete, react to the selected message (`+` shows the emoji above it) |
 | `v` | Pick several messages; `f`, `yy` and `dd` then act on all of them. `Esc` lets go |
 | `Space b`, `Space B` | Save the message, show saved messages |
 | `Space g` | Media, documents and links of the chat (`Tab` changes part) |
@@ -118,6 +118,7 @@ Prefer the mouse? Press `?`, or click `help` at the bottom of the chat list, and
 | `Space s` | Sensor for screen sharing: blur chat text and pictures |
 | `Space c` | Themes; `x` removes one |
 | `gh` | Overview |
+| `Esc` | Step back: out of typing, a reply, a view, the search, then close the open chat. Its draft and files stay |
 
 A key that waits for another, such as `Space`, shows what can follow it.
 
@@ -135,7 +136,7 @@ Some things are Keely's own and never reach WhatsApp or your phone. They live in
 
 - **Mute** (`Space m`): the chat posts no notification and doesn't count on the Dock icon.
 - **Handled** (`Space h`): the chat leaves the Reply filter until a newer message comes.
-- **Remind me** (`Space z`, then a time): the chat comes back to Reply then, with a notification.
+- **Remind me** (`Space z`, then a time): the chat shows a bell with the time, and comes back to Reply then, with a notification. `Space Z` lists every reminder; `x` removes one.
 - **Saved replies**: type `/+pagi pagi mas, izin update` and press Enter to save one. Type `/pagi` to use it, `/-pagi` to remove it.
 - **Mentions**: a chat where someone tags you, or answers you in a group, shows `@` until you open it, and has its own filter. A tag rings even in a muted chat.
 - **Watched words**: type `/watch invoice` and press Enter. A message with that word rings even in a muted chat. `/unwatch invoice` stops it.

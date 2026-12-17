@@ -56,6 +56,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ("Space m", "Mute / unmute"),
         ("Space h", "Mark as handled"),
         ("Space z", "Remind me later"),
+        ("Space Z", "Reminders"),
         ("dd", "Delete chat"),
         ("c", "New chat"),
         ("Space a", "Archived chats"),
@@ -150,11 +151,10 @@ pub fn hints(prefix: char, list: bool, composing: bool, held: bool) -> Vec<(&'st
             if held {
                 v.push(("u", "Take back the sent message"));
             }
-            v.extend([("B", "Saved messages"), ("g", "Media, docs and links"), ("m", "Mute / unmute"), ("h", "Mark as handled"), ("z", "Remind me…"), ("s", "Sensor"), ("c", "Themes")]);
+            v.extend([("B", "Saved messages"), ("Z", "Reminders"), ("g", "Media, docs and links"), ("m", "Mute / unmute"), ("h", "Mark as handled"), ("z", "Remind me…"), ("s", "Sensor"), ("c", "Themes")]);
             v
         }
         'z' => crate::local::SNOOZES.to_vec(),
-        '+' => crate::actions::REACTIONS.to_vec(),
         'g' => vec![("g", "Top"), ("h", "Overview")],
         'd' => vec![("d", if list { "Delete chat" } else { "Delete message" })],
         'y' => vec![("y", "Copy")],
@@ -626,6 +626,9 @@ fn escape(s: &mut State, tx: &mut Tx) {
         s.toggle_archived_view();
     } else if !s.search.text.is_empty() {
         s.clear_search();
+    } else if s.open.is_some() {
+        // Its draft and files stay with it for when it opens again.
+        s.close_chat(tx);
     }
 }
 
@@ -779,6 +782,7 @@ fn normal_keys(s: &mut State, op: Option<char>, c: char, count: Option<isize>, s
             }
         }
         (Some(LEADER), 'B') => s.toggle_saved_view(),
+        (Some(LEADER), 'Z') => s.toggle_reminders_view(),
         (Some(LEADER), 'g') => s.open_gallery(tx),
         // Space is the leader: Space then a key runs an app command, as <leader> does in Neovim.
         (Some(LEADER), LEADER) => s.alternate_chat(tx),

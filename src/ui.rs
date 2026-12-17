@@ -338,7 +338,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .reveal_selected(true)
             .virtual_selected_row(selected_key.as_deref());
         col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
-            .child(col().w_full().px(8.0).child(archive_row(s, p)).child(scheduled_row(s, p)).child(crate::shelf::saved_row(s, p)))
+            .child(col().w_full().px(8.0).child(archive_row(s, p)).child(scheduled_row(s, p)).child(crate::shelf::reminders_row(s, p)).child(crate::shelf::saved_row(s, p)))
             .child(list)
     };
 
@@ -519,14 +519,16 @@ pub struct Marks {
     pub muted: bool,
     /// It waits for the user's answer.
     pub waiting: bool,
-    /// It's put aside until a reminder.
-    pub later: bool,
+    /// It's put aside until a reminder at this time.
+    pub later: Option<i64>,
+    /// Its reminder came due.
+    pub due: bool,
     /// Someone called for the user by name in it.
     pub mention: bool,
 }
 
 fn marks(s: &State, c: &Chat, now: i64) -> Marks {
-    Marks { muted: s.local.muted(&c.jid), waiting: s.local.waiting(c, now), later: s.local.snoozed_until(&c.jid, now).is_some(), mention: s.local.mentioned.contains(&c.jid) }
+    Marks { muted: s.local.muted(&c.jid), waiting: s.local.waiting(c, now), later: s.local.snoozed_until(&c.jid, now), due: s.local.due(&c.jid, now), mention: s.local.mentioned.contains(&c.jid) }
 }
 
 /// The list's filters under the search, on one line, each with how many chats it shows.
@@ -595,8 +597,10 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
                 bottom = bottom.child(icons::clock(if alert { p.danger } else { p.faint }).size(15.0, 15.0));
             }
             if asking.is_none() {
-                if marks.later {
-                    bottom = bottom.child(text("Later").font(ty::META).color(p.faint).nowrap());
+                if let Some(at) = marks.later {
+                    bottom = bottom.child(crate::shelf::reminder_badge(false, at, crate::organize::now(), p));
+                } else if marks.due {
+                    bottom = bottom.child(crate::shelf::reminder_badge(true, 0, 0, p));
                 } else if marks.waiting && !unread {
                     bottom = bottom.child(text("Reply").font(ty::BADGE).color(p.accent).px(6.0).py(1.0).radius(8.0).border(1.0, p.accent.alpha(0.45)).nowrap());
                 }
@@ -1117,6 +1121,25 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let voice = if m.is_audio() { (s.voice_progress(&m.id), s.downloading.contains(&m.id)) } else { (None, false) };
     // Saved to come back to, and picked to act on with others.
     let kept = (s.open.as_ref().is_some_and(|o| s.local.is_saved(&o.jid, &m.id)), s.marks.contains(&m.id));
+    // `+` waits for an emoji: the choices sit right above the message they go on.
+    if selected && s.pending.ends_with('+') {
+        let mut picker = row().key("react-picker").gap(4.0).padding(4.0).radius(16.0).fill(p.header).border(1.0, p.line).shadow(4.0, 14.0, p.shadow.alpha(0.3));
+        for (k, emoji) in crate::actions::REACTIONS {
+            let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+            picker = picker.child(
+                row().key(format!("react-pick/{k}")).role("button").label(format!("React {emoji}")).h(32.0).px(8.0).gap(5.0).center_y().radius(12.0)
+                    .fill(if mine { p.selected } else { Color::TRANSPARENT }).hover_fill(p.hover)
+                    .child(text(emoji).font(ty::NAME).color(p.text))
+                    .child(kbd(k, p))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.pending.clear();
+                        s.react(i, emoji, tx);
+                    }),
+            );
+        }
+        let line = row().w_full().pt(6.0).pl(if sender_pic.is_some() { SENDER_W } else { 0.0 }).child(picker.transition(Transition::offset(0.0, 6.0)));
+        row_el = row_el.child(if m.from_me { line.justify_end() } else { line });
+    }
     row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, p));
     // The question about this message sits right under it, on its side.
     if let Some(a) = asking {

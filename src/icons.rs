@@ -127,6 +127,11 @@ pub fn link(color: Color) -> El {
     icon("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1", 18.0, 1.8, color)
 }
 
+/// A reminder.
+pub fn bell(color: Color) -> El {
+    icon("M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15zM10 20.5h4", 18.0, 1.8, color)
+}
+
 /// Quiet hours: a moon.
 pub fn moon(color: Color) -> El {
     icon("M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z", 17.0, 1.8, color)

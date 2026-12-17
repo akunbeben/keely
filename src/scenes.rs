@@ -37,7 +37,27 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("saved", saved),
     ("gallery", gallery),
     ("followup", followup),
+    ("react", react),
 ];
+
+/// Reminders on chats and messages, and the reaction choices over the selected message.
+fn react(s: &mut State) {
+    chat(s);
+    let t = now();
+    let open = s.chats[0].jid.clone();
+    s.attachments.clear();
+    s.reply = None;
+    s.draft.clear();
+    s.mode = crate::Mode::Normal;
+    s.pane = crate::Pane::Chat;
+    s.msel = Some(s.messages.len() - 1);
+    s.pending = "+".into();
+    s.local.snooze(&s.chats[3].jid.clone(), t + 3 * 3600);
+    s.local.snooze(&s.chats[4].jid.clone(), t - 60);
+    let m = &s.messages[s.messages.len() - 2];
+    s.local.remind_saved(crate::local::Saved { jid: open, id: m.id.clone(), line: m.line(), ts: m.ts, ..Default::default() }, t + 86_400);
+    s.local_rev += 1;
+}
 
 /// The saved messages, with picks, a saved mark and a message that can still be taken back.
 fn saved(s: &mut State) {

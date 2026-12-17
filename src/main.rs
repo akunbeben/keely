@@ -1642,20 +1642,28 @@ mod tests {
     }
 
     #[test]
-    fn escape_never_drops_files_or_closes_the_chat() {
+    fn escape_never_drops_files_and_closes_the_chat_from_the_list() {
         let mut rt = vim_app();
         rt.update(|s, tx| {
             s.attachments = vec!["/etc/hosts".into()];
             s.start_reply(0, tx);
         });
         rt.frame(1.0 / 60.0);
-        for _ in 0..6 {
+        // Out of typing, the reply goes, then the list, where Escape closes the chat.
+        for _ in 0..3 {
             press(&mut rt, rune::Key::Escape);
         }
         rt.update(|s, _| {
             assert!(s.reply.is_none(), "Escape drops a reply");
             assert_eq!(s.attachments.len(), 1, "Escape dropped the files");
-            assert!(s.is_open("1@s.whatsapp.net") && s.pane == Pane::List, "Escape stops at the chat list");
+            assert!(s.is_open("1@s.whatsapp.net") && s.pane == Pane::List);
+        });
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, tx| {
+            assert!(s.open.is_none(), "Escape in the list closes the chat");
+            // Its files wait for it.
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), false, tx);
+            assert_eq!(s.attachments.len(), 1);
         });
         // An edit that changed stays too; `Space d` drops it all.
         rt.update(|s, tx| {
@@ -1664,11 +1672,30 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         press(&mut rt, rune::Key::Escape);
-        press(&mut rt, rune::Key::Escape);
-        rt.update(|s, _| assert!(s.editing.is_some() && s.draft.text == "siap, tak cek"));
+        rt.update(|s, tx| {
+            assert!(s.editing.is_some() && s.draft.text == "siap, tak cek");
+            s.normal(Pane::Chat, tx);
+        });
         press(&mut rt, key(" "));
         press(&mut rt, key("d"));
         rt.update(|s, _| assert!(s.editing.is_none() && s.attachments.is_empty() && s.draft.text.is_empty()));
+    }
+
+    #[test]
+    fn plus_shows_the_reactions_above_the_message() {
+        let mut rt = vim_app();
+        rt.update(|s, _| s.msel = Some(0));
+        press(&mut rt, key("+"));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let shows = |rt: &rune::Runtime<State>, key: &str| rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key));
+        assert!(shows(&rt, "react-picker") && !shows(&rt, "which-key"), "the choices show in the chat, not the list");
+        let picker = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("react-picker")).unwrap().rect;
+        let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("msg/m1")).unwrap().rect;
+        assert!(picker[1] + picker[3] <= bubble[1], "the picker sits above its message: {picker:?} {bubble:?}");
+        press(&mut rt, rune::Key::Escape);
+        assert!(!shows(&rt, "react-picker"));
     }
 
     #[test]
