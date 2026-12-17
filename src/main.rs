@@ -134,6 +134,8 @@ pub struct State {
     pub flash: Option<(String, Instant)>,
     /// When the connection state last changed.
     pub conn_since: Instant,
+    /// When a download the user asked for last started.
+    pub download_since: Option<Instant>,
     /// When the search text last changed.
     pub search_since: Option<Instant>,
     /// Something moved last frame: one more draws it at rest.
@@ -283,6 +285,7 @@ impl Default for State {
             flash: None,
             conn_since: Instant::now(),
             search_since: None,
+            download_since: None,
             was_moving: false,
             avatars: HashMap::new(),
             ready: 0,
@@ -850,6 +853,7 @@ impl State {
         }
         let (jid, id) = (open.jid.clone(), m.id.clone());
         self.downloading.insert(id.clone());
+        self.download_since = Some(Instant::now());
         // Its badge breathes until the file is there.
         self.send(Command::Download { jid, id });
         tx.wake_after(Duration::from_millis(33));

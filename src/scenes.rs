@@ -52,6 +52,7 @@ fn motion(s: &mut State) {
     let n = s.messages.len();
     s.flash = Some((s.messages[n - 3].id.clone(), std::time::Instant::now()));
     s.downloading.insert("v1".into());
+    s.download_since = Some(std::time::Instant::now());
     s.messages[n - 1].status = 0;
     s.messages[n - 1].ts = now();
     let open = s.chats[0].jid.clone();

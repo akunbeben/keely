@@ -77,7 +77,8 @@ impl State {
     pub fn moving(&self) -> Moving {
         let now = Instant::now();
         let secs = crate::organize::now();
-        let open_downloads = self.messages.iter().rev().take(200).any(|m| self.downloading.contains(&m.id));
+        // A download that failed says nothing, so its pulse stops after a while like any wait.
+        let open_downloads = self.download_since.is_some_and(|at| now - at < WAIT_MOVES) && self.messages.iter().rev().take(200).any(|m| self.downloading.contains(&m.id));
         let q = self.search.text.trim();
         Moving {
             downloading: open_downloads,
@@ -181,5 +182,12 @@ mod tests {
         assert!(s.moving().pending);
         s.messages[0].ts = now - PENDING_PULSES - 1;
         assert!(!s.moving().pending, "a message stuck offline stops pulsing");
+        // A download that failed never lands: its pulse stops too.
+        s.messages[0].id = "d".into();
+        s.downloading.insert("d".into());
+        s.download_since = Some(Instant::now());
+        assert!(s.moving().downloading);
+        s.download_since = Some(Instant::now() - WAIT_MOVES);
+        assert!(!s.moving().any(), "a failed download keeps the app awake");
     }
 }

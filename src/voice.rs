@@ -64,6 +64,7 @@ impl State {
         if m.file.is_empty() {
             let (jid, id) = (open.jid.clone(), m.id.clone());
             if self.downloading.insert(id.clone()) {
+                self.download_since = Some(std::time::Instant::now());
                 self.send(Command::Download { jid, id });
             }
             return;
