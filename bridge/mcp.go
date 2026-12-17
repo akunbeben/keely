@@ -389,7 +389,7 @@ func (s *mcpServer) handle(req rpcReq) (any, *rpcErr) {
 		return map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "keely", "version": "0.2.3"},
+			"serverInfo":      map[string]any{"name": "keely", "version": "0.2.4"},
 			"instructions":    instructions,
 		}, nil
 	case "ping":
