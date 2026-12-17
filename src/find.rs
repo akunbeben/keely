@@ -229,65 +229,93 @@ impl State {
     }
 }
 
+/// Height of a section's title above its first row.
+const HEAD_H: f32 = 32.0;
+/// Height of a contact or message row.
+const ROW_H: f32 = 58.0;
+
 fn head(label: &str, p: &Pal) -> El {
-    text(label.to_owned()).font(ty::BADGE).color(p.accent).px(14.0).pt(14.0).pb(6.0)
+    row().w_full().h(HEAD_H).px(14.0).items_end().pb(6.0).child(text(label.to_owned()).font(ty::BADGE).color(p.accent))
 }
 
-/// The rows a search adds below the chats. `first`: how many chat rows come before them, to
-/// place the cursor.
-pub fn rows(s: &State, first: usize, p: &Pal) -> El {
+/// Whether search row `j` starts its section, so a title goes above it.
+fn starts_section(extras: &[Extra], j: usize) -> bool {
+    j == 0 || std::mem::discriminant(&extras[j]) != std::mem::discriminant(&extras[j - 1])
+}
+
+/// The height of search row `j`, with its section's title.
+pub fn row_height(s: &State, j: usize) -> f32 {
     let extras = s.extras();
-    if extras.is_empty() {
-        return el();
+    if j < extras.len() && starts_section(&extras, j) { ROW_H + HEAD_H } else { ROW_H }
+}
+
+/// The key of search row `j` in the chat list.
+pub fn row_key(s: &State, j: usize) -> String {
+    match s.extras().get(j) {
+        Some(Extra::Contact(k)) => s.contacts.get(*k).map_or_else(|| format!("contact/#{j}"), |c| format!("contact/{}", c.jid)),
+        Some(Extra::Hit(k)) => s.hits.get(*k).map_or_else(|| format!("hit/#{j}"), |h| format!("hit/{}/{}", h.jid, h.msg.id)),
+        None => format!("extra/#{j}"),
     }
-    let mut list = col().key("search-extras").w_full().px(8.0).pb(8.0);
-    let mut last = None;
-    for (i, extra) in extras.into_iter().enumerate() {
-        let cursor = s.pane == Pane::List && s.cursor == first + i;
-        let kind = std::mem::discriminant(&extra);
-        if last != Some(kind) {
-            list = list.child(head(if matches!(extra, Extra::Contact(_)) { "Contacts" } else { "Messages" }, p));
-            last = Some(kind);
+}
+
+/// What changes the search rows, for the list to build them again.
+pub fn rows_version(s: &State) -> (usize, usize, &str) {
+    (s.contacts.len(), s.hits.len(), s.hits_for.as_str())
+}
+
+/// Search row `j`, which the chat list shows after its `first` chats. A contact or a message
+/// found, with its section's title above the first of each.
+pub fn row_at(s: &State, j: usize, first: usize, p: &Pal) -> El {
+    let extras = s.extras();
+    let Some(extra) = extras.get(j).copied() else { return el() };
+    let i = first + j;
+    let cursor = s.pane == Pane::List && s.cursor == i;
+    let (key, jid, name, line, stamp, pic) = match extra {
+        Extra::Contact(k) => {
+            let c = &s.contacts[k];
+            let number = c.jid.split('@').next().map(|u| format::name(&format!("+{u}"), s.sensor)).unwrap_or_default();
+            (format!("contact/{}", c.jid), c.jid.clone(), c.name.clone(), number, String::new(), None)
         }
-        let (key, jid, name, line, stamp, pic) = match extra {
-            Extra::Contact(k) => {
-                let c = &s.contacts[k];
-                let number = c.jid.split('@').next().map(|u| format::name(&format!("+{u}"), s.sensor)).unwrap_or_default();
-                (format!("contact/{}", c.jid), c.jid.clone(), c.name.clone(), number, String::new(), None)
-            }
-            Extra::Hit(k) => {
-                let h = &s.hits[k];
-                (format!("hit/{}/{}", h.jid, h.msg.id), h.jid.clone(), h.name.clone(), hit_line(h), fmt::stamp(h.msg.ts), chat_pic(s, &h.jid))
-            }
-        };
-        let name = format::name(&name, s.sensor);
-        let shown = cursor || s.revealed(&key);
-        let line = text(line).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
-        let avatar = match pic.filter(|_| shown) {
-            Some(img) => avatar_pic(Some(img), &jid, &name, 40.0, p.dark),
-            None => avatar_el(&jid, &name, 40.0, p.dark),
-        };
-        let hover = key.clone();
-        let mut r = row().key(key).role("option").label(name.clone()).w_full().h(58.0).px(10.0).gap(12.0).center_y().radius(12.0)
-            .fill(if cursor { p.hover } else { Color::TRANSPARENT })
-            .hover_fill(p.hover)
-            .child(avatar)
-            .child(col().grow(1.0).shrink().gap(3.0)
-                .child(row().w_full().gap(8.0).center_y()
-                    .child(text(name).font(ty::NAME).color(p.text).truncate().grow(1.0).shrink())
-                    .child(text(stamp).font(ty::META).color(p.faint).nowrap()))
-                .child(if shown { line } else { line.blur(5.0) }))
-            .on_hover_change(move |s: &mut State, on, _: &mut Tx| crate::ui::peek(s, &hover, on))
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                let insert = s.mode == Mode::Insert;
-                s.open_extra(i, insert, tx);
-            });
-        if cursor {
-            r = r.border(1.5, p.accent.alpha(0.55));
+        Extra::Hit(k) => {
+            let h = &s.hits[k];
+            (format!("hit/{}/{}", h.jid, h.msg.id), h.jid.clone(), h.name.clone(), hit_line(h), fmt::stamp(h.msg.ts), chat_pic(s, &h.jid))
         }
-        list = list.child(r);
+    };
+    let name = format::name(&name, s.sensor);
+    let shown = cursor || s.revealed(&key);
+    let line = text(line).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
+    let avatar = match pic.filter(|_| shown) {
+        Some(img) => avatar_pic(Some(img), &jid, &name, 40.0, p.dark),
+        None => avatar_el(&jid, &name, 40.0, p.dark),
+    };
+    let hover = key.clone();
+    let mut r = row().key(key.clone()).role("option").label(name.clone()).w_full().h(ROW_H).px(10.0).gap(12.0).center_y().radius(12.0)
+        .fill(if cursor { p.hover } else { Color::TRANSPARENT })
+        .hover_fill(p.hover)
+        .child(avatar)
+        .child(col().grow(1.0).shrink().gap(3.0)
+            .child(row().w_full().gap(8.0).center_y()
+                .child(text(name).font(ty::NAME).color(p.text).truncate().grow(1.0).shrink())
+                .child(text(stamp).font(ty::META).color(p.faint).nowrap()))
+            .child(if shown { line } else { line.blur(5.0) }))
+        .on_hover_change(move |s: &mut State, on, _: &mut Tx| crate::ui::peek(s, &hover, on))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let insert = s.mode == Mode::Insert;
+            s.open_visible(i, insert, tx);
+        });
+    if cursor {
+        r = r.border(1.5, p.accent.alpha(0.55));
     }
-    list
+    if !starts_section(&extras, j) {
+        return r;
+    }
+    col().w_full().child(head(if matches!(extra, Extra::Contact(_)) { "Contacts" } else { "Messages" }, p)).child(r)
+}
+
+/// The search rows alone, when no chat matches.
+pub fn rows(s: &State, p: &Pal) -> El {
+    let n = s.extras().len();
+    (0..n).fold(col().key("search-extras").w_full().px(8.0).pb(8.0), |list, j| list.child(row_at(s, j, 0, p)))
 }
 
 #[cfg(test)]

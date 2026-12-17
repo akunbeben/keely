@@ -279,7 +279,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                 text("Press c to start a new chat").font(ty::PREVIEW).color(p.faint)
             })
     } else if visible.is_empty() && !s.extras().is_empty() {
-        col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(crate::find::rows(s, 0, p))
+        col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(crate::find::rows(s, p))
     } else if visible.is_empty() && !s.archived_view {
         let note = if crate::format::typed_number(&s.search.text).is_some() {
             ""
@@ -300,6 +300,9 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         } else {
             s.open.as_ref().map(|o| format!("chat/{}", o.jid))
         };
+        // What a search adds (contacts, messages) comes after the chats, in the same list: a
+        // virtual list grows its rows in and must be the last thing in its scroll view.
+        let chats = visible.len();
         let list = col()
             .key("chat-list")
             .role("listbox")
@@ -307,11 +310,18 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .w_full()
             .px(8.0)
             .pb(8.0)
+            .growth(rune::GrowthSpec::default())
             .virtual_rows(
-                visible.len(),
+                chats + s.extras().len(),
                 ROW_H,
-                |s: &State, i| std::borrow::Cow::Owned(listed(s, i).map_or_else(|| format!("chat/#{i}"), |c| format!("chat/{}", c.jid))),
+                move |s: &State, i| std::borrow::Cow::Owned(match i.checked_sub(chats) {
+                    Some(j) => crate::find::row_key(s, j),
+                    None => listed(s, i).map_or_else(|| format!("chat/#{i}"), |c| format!("chat/{}", c.jid)),
+                }),
                 move |s: &State, pos| {
+                    if let Some(j) = pos.checked_sub(chats) {
+                        return crate::find::row_at(s, j, chats, &pal);
+                    }
                     let Some(c) = listed(s, pos) else { return el() };
                     let selected = s.is_open(&c.jid);
                     let cursor = s.pane == Pane::List && pos == s.cursor;
@@ -322,20 +332,14 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), s.asking_chat(&c.jid), marks(s, c, now), &pal)
                 },
             )
-            .virtual_row_heights(|_: &State, _| ROW_H)
-            .virtual_row_heights_version(0u8)
-            .virtual_rows_version((s.chats_rev, s.search.text.as_str(), s.archived_view, crate::ask::code(s.ask.as_ref()), s.filter, s.local_rev))
+            .virtual_row_heights(move |s: &State, i| i.checked_sub(chats).map_or(ROW_H, |j| crate::find::row_height(s, j)))
+            .virtual_row_heights_version(crate::find::rows_version(s))
+            .virtual_rows_version((s.chats_rev, s.search.text.as_str(), s.archived_view, crate::ask::code(s.ask.as_ref()), s.filter, s.local_rev, crate::find::rows_version(s)))
             .reveal_selected(true)
             .virtual_selected_row(selected_key.as_deref());
-        // What a search adds comes after the chats. Rows that grow in must be the last thing in
-        // their scroll view, so the list only does that when nothing follows it.
-        let extras = !s.extras().is_empty();
-        let list = if extras { list } else { list.growth(rune::GrowthSpec::default()) };
-        let after = crate::find::rows(s, visible.len(), p);
-        let scroll = col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
+        col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
             .child(col().w_full().px(8.0).child(archive_row(s, p)).child(scheduled_row(s, p)).child(crate::shelf::saved_row(s, p)))
-            .child(list);
-        if extras { scroll.child(after) } else { scroll }
+            .child(list)
     };
 
     let simple = s.style.is_simple();

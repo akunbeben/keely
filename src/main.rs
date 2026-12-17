@@ -2022,6 +2022,29 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_matches_chats_and_finds_more_shows_both() {
+        // Once crashed: the chat list lost its growth when rows followed it.
+        let mut rt = vim_app();
+        press(&mut rt, key("/"));
+        rt.update(|s, tx| {
+            s.search.replace_text("an");
+            s.search_changed(tx);
+            s.apply(Event::Contacts { items: vec![Member { jid: "9@s.whatsapp.net".into(), name: "Anton".into() }] }, tx);
+            s.apply(Event::Found { query: "an".into(), items: vec![Hit { jid: "1@s.whatsapp.net".into(), name: "Budi".into(), msg: Msg { id: "m1".into(), ts: 1, text: "makan".into(), ..Default::default() } }] }, tx);
+            assert_eq!((s.visible().len(), s.extras().len()), (1, 2));
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("contact/9@s.whatsapp.net")), "the contact row shows");
+        // The last row is the message; Enter opens its chat.
+        press(&mut rt, rune::Key::Down);
+        press(&mut rt, rune::Key::Down);
+        press(&mut rt, rune::Key::Enter);
+        rt.update(|s, _| assert!(s.is_open("1@s.whatsapp.net") && s.search.text.is_empty()));
+    }
+
+    #[test]
     fn a_long_message_opens_at_its_end() {
         let mut rt = app();
         rt.frame(1.0 / 60.0);
