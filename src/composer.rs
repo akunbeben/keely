@@ -16,6 +16,8 @@ pub struct Forward {
     pub id: String,
     /// What it holds, in one line.
     pub line: String,
+    /// More messages of the same chat to forward with it, in their order.
+    pub more: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

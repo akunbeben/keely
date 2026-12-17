@@ -3,31 +3,37 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod ask;
 mod attach;
 mod bridge;
 #[cfg(target_os = "macos")]
 mod call;
 mod cache;
+mod find;
 mod fmt;
-mod dialogs;
 mod format;
+mod help;
 mod icons;
 mod keys;
+mod local;
 mod login;
 mod menus;
 mod notify;
+mod organize;
 mod overview;
 #[cfg(target_os = "macos")]
 mod preview;
 mod qr;
 mod scenes;
 mod settings;
+mod shelf;
 mod simple;
 mod composer;
 mod schedule;
 mod theme;
 mod themes;
 mod ui;
+mod voice;
 mod vscode;
 
 use std::cell::RefCell;
@@ -35,7 +41,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bridge::{Bridge, Chat, Command, Event, Member, Msg, Scheduled};
+use bridge::{Bridge, Chat, Command, Event, Hit, Member, Msg, Scheduled};
 use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Titlebar, Tx};
 use simple::Style;
 
@@ -48,15 +54,6 @@ pub enum Conn {
     Offline,
     /// The bridge process ended.
     Down,
-}
-
-pub enum Dialog {
-    Help,
-    NewChat,
-    /// A destructive chat action waiting for a yes.
-    Confirm(actions::Confirm),
-    /// Delete message `idx`; `everyone` when it can still be deleted for everyone.
-    DeleteMsg { idx: usize, everyone: bool },
 }
 
 /// Vim modes: Normal moves around, Insert types into the focused field.
@@ -92,7 +89,20 @@ pub struct State {
     /// Bumped whenever `chats` is replaced, to key caches of what's derived from it.
     pub chats_rev: u64,
     /// The last `visible()` answer and what it was computed from.
-    visible_cache: RefCell<Option<(u64, String, bool, Rc<[usize]>)>>,
+    visible_cache: RefCell<Option<(u64, String, bool, local::Filter, u64, Rc<[usize]>)>>,
+    /// Mutes, reminders, handled chats and saved replies: Keely's own, not WhatsApp's.
+    pub local: local::Local,
+    local_path: Option<std::path::PathBuf>,
+    /// Bumped whenever `local` changes or a reminder comes due.
+    pub local_rev: u64,
+    /// When the next reminder comes due.
+    next_due: Option<i64>,
+    /// What the chat list shows.
+    pub filter: local::Filter,
+    /// The number on the app's icon.
+    badge: u32,
+    /// Escape closed the saved-reply picker until the draft changes.
+    pub snippet_off: bool,
     msg_cache: cache::MsgCache,
     pub search: TextEdit,
     /// Highlighted row in the filtered chat list.
@@ -128,7 +138,45 @@ pub struct State {
     pub draft: TextEdit,
     /// Unsent messages of the chats that aren't open.
     drafts: HashMap<String, composer::Composer>,
-    pub dialog: Option<Dialog>,
+    /// A question waiting for a yes, shown in line.
+    pub ask: Option<ask::Ask>,
+    /// The sidebar shows help instead of the chats, scrolled this far.
+    pub help_view: bool,
+    pub help_y: f32,
+    /// The address book, for starting a chat by name.
+    pub contacts: Vec<Member>,
+    /// Messages the search found, and the text they were found for.
+    pub hits: Vec<Hit>,
+    hits_for: String,
+    /// When the search asks the archive, once typing pauses.
+    search_due: Option<Instant>,
+    /// How far back the open chat is loaded.
+    pub older: find::Older,
+    /// The open chat shows messages from far back and not its newest ones.
+    pub detached: bool,
+    /// The message to select once the messages around it arrive.
+    jump: Option<String>,
+    /// The voice message playing or paused.
+    voice: Option<voice::Voice>,
+    /// Unread messages of the chat just opened, until its history says which they are.
+    unread_pending: u32,
+    /// The first message that was unread when the chat opened, and how many were: a line above it.
+    pub unread_mark: Option<(String, u32)>,
+    /// Messages that arrived below what's on screen.
+    pub below: u32,
+    /// The saved messages or a chat's gallery, shown in the sidebar in place of the chats.
+    pub shelf: Option<shelf::Shelf>,
+    pub shelf_cursor: usize,
+    /// The gallery the sidebar shows.
+    pub gallery: Vec<Msg>,
+    /// Messages of the open chat picked to forward, copy or delete together, by id.
+    pub marks: std::collections::BTreeSet<String>,
+    /// A sent text message and when it really goes: until then it can be taken back.
+    pub held: Option<(local::Held, Instant)>,
+    /// The open chat is only looked at: its messages stay unread until the user types or says so.
+    pub peeking: bool,
+    /// The chat open before this one, to switch back to.
+    pub last_chat: Option<String>,
     /// Files waiting to be sent with the draft as caption.
     pub attachments: Vec<std::path::PathBuf>,
     /// Their pictures, by file path.
@@ -174,7 +222,7 @@ pub struct State {
     pub sched_cursor: usize,
     /// Highlighted row of the overview shown with no chat open.
     pub ov_cursor: usize,
-    pub phone: TextEdit,
+    /// A number typed in the search is being looked up on WhatsApp.
     pub checking: bool,
     pub toast: Option<(String, Instant)>,
     focused: bool,
@@ -189,6 +237,13 @@ impl Default for State {
             chats: Vec::new(),
             chats_rev: 0,
             visible_cache: RefCell::new(None),
+            local: local::Local::default(),
+            local_path: None,
+            local_rev: 0,
+            next_due: None,
+            filter: local::Filter::All,
+            badge: 0,
+            snippet_off: false,
             msg_cache: cache::MsgCache::new(8),
             search: TextEdit::default(),
             cursor: 0,
@@ -211,7 +266,27 @@ impl Default for State {
             typing: HashMap::new(),
             draft: TextEdit::default(),
             drafts: HashMap::new(),
-            dialog: None,
+            ask: None,
+            help_view: false,
+            help_y: 0.0,
+            shelf: None,
+            shelf_cursor: 0,
+            gallery: Vec::new(),
+            marks: std::collections::BTreeSet::new(),
+            held: None,
+            peeking: false,
+            last_chat: None,
+            contacts: Vec::new(),
+            hits: Vec::new(),
+            hits_for: String::new(),
+            search_due: None,
+            older: find::Older::Idle,
+            detached: false,
+            jump: None,
+            voice: None,
+            unread_pending: 0,
+            unread_mark: None,
+            below: 0,
             reply: None,
             forward: None,
             picking: None,
@@ -234,7 +309,6 @@ impl Default for State {
             themes: themes::Themes::default(),
             sched_cursor: 0,
             ov_cursor: 0,
-            phone: TextEdit::default(),
             checking: false,
             toast: None,
             focused: true,
@@ -260,26 +334,32 @@ impl State {
 
     /// Indices into `chats` that match the search, in list order.
     pub fn visible(&self) -> Rc<[usize]> {
-        if let Some((rev, q, archived, v)) = &*self.visible_cache.borrow()
+        if let Some((rev, q, archived, filter, local, v)) = &*self.visible_cache.borrow()
             && *rev == self.chats_rev
             && *archived == self.archived_view
+            && *filter == self.filter
+            && *local == self.local_rev
             && *q == self.search.text
         {
             return v.clone();
         }
         let v: Rc<[usize]> = self.filter_chats().into();
-        *self.visible_cache.borrow_mut() = Some((self.chats_rev, self.search.text.clone(), self.archived_view, v.clone()));
+        *self.visible_cache.borrow_mut() = Some((self.chats_rev, self.search.text.clone(), self.archived_view, self.filter, self.local_rev, v.clone()));
         v
     }
 
     fn filter_chats(&self) -> Vec<usize> {
         let q = self.search.text.trim().to_lowercase();
         let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+        let now = organize::now();
+        // A search looks through every chat; the filter narrows the list only without one.
+        let filter = if self.archived_view { local::Filter::All } else { self.filter };
         self.chats
             .iter()
             .enumerate()
             .filter(|(_, c)| {
                 (c.archived == self.archived_view || !q.is_empty())
+                    && (!q.is_empty() || self.local.shows(filter, c, now))
                     && (q.is_empty()
                     || c.name.to_lowercase().contains(&q)
                     || (digits.len() >= 3 && c.jid.contains(&digits)))
@@ -294,6 +374,31 @@ impl State {
 
     /// Opens a chat. `insert` puts the caret in the composer; otherwise Normal mode browses it.
     pub fn open_chat(&mut self, jid: String, name: String, insert: bool, tx: &mut Tx) {
+        self.show_chat(jid, name, insert, false, tx);
+    }
+
+    /// Opens a chat to look at it only: nothing is marked read, here or on WhatsApp, until the
+    /// user types in it or marks it read.
+    pub fn peek_chat(&mut self, jid: String, name: String, tx: &mut Tx) {
+        self.show_chat(jid, name, false, true, tx);
+    }
+
+    /// Reads the chat that was only looked at: its unread count goes and WhatsApp hears of it.
+    pub fn read_peeked(&mut self, tx: &mut Tx) {
+        let Some(jid) = self.open.as_ref().map(|o| o.jid.clone()).filter(|_| std::mem::take(&mut self.peeking)) else { return };
+        self.send(Command::Open { jid: jid.clone() });
+        if let Some(c) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            c.unread = 0;
+        }
+        notify::clear(&jid);
+        self.chat_seen(&jid, tx);
+    }
+
+    fn show_chat(&mut self, jid: String, name: String, insert: bool, peek: bool, tx: &mut Tx) {
+        // Opened for real while it was only looked at: now it's read.
+        if self.is_open(&jid) && !peek {
+            self.read_peeked(tx);
+        }
         if !self.is_open(&jid) {
             self.close_schedule();
             let left = self.take_composer();
@@ -304,20 +409,34 @@ impl State {
             self.restore_composer(draft);
             if let Some(prev) = &self.open {
                 self.msg_cache.put(prev.jid.clone(), std::mem::take(&mut self.messages));
+                self.last_chat = Some(prev.jid.clone());
             }
+            self.ask = None;
             self.messages = self.msg_cache.take(&jid).unwrap_or_default();
             self.msg_range = 0..0;
             self.msel = None;
             self.viewer = None;
-            self.send(Command::Open { jid: jid.clone() });
+            self.marks.clear();
+            self.peeking = peek;
+            self.send(if peek { Command::Peek { jid: jid.clone() } } else { Command::Open { jid: jid.clone() } });
             if jid.ends_with("@g.us") {
                 self.send(Command::Members { jid: jid.clone() });
             }
+            self.unread_mark = None;
+            self.below = 0;
+            self.unread_pending = 0;
+            self.older = find::Older::Idle;
+            self.detached = false;
+            self.jump = None;
             if let Some(c) = self.chats.iter_mut().find(|c| c.jid == jid) {
-                c.unread = 0;
+                // A peek keeps the count; the line above the unread messages shows either way.
+                self.unread_pending = if peek { c.unread } else { std::mem::take(&mut c.unread) };
             }
             tx.set_title(format!("{} · Keely", format::name(&name, self.sensor)));
-            notify::clear(&jid);
+            if !peek {
+                notify::clear(&jid);
+                self.chat_seen(&jid, tx);
+            }
             self.open = Some(Open { jid, name });
             self.sync_images();
             // Without this the rows grow in from nothing, and a long message takes seconds.
@@ -328,8 +447,9 @@ impl State {
             self.cursor = p;
         }
         let picked = self.attach_forward(tx);
-        // In the Simple style an open chat is always ready to type in.
-        if insert || picked || self.style.is_simple() {
+        // In the Simple style an open chat is always ready to type in. A peek never is: typing
+        // is what reads it.
+        if !peek && (insert || picked || self.style.is_simple()) {
             self.insert_composer(tx);
         } else {
             self.normal(Pane::Chat, tx);
@@ -340,6 +460,8 @@ impl State {
     pub fn close_chat(&mut self, tx: &mut Tx) {
         self.close_schedule();
         let Some(prev) = self.open.take() else { return };
+        self.peeking = false;
+        self.marks.clear();
         let left = self.take_composer();
         self.keep_draft(prev.jid.clone(), left);
         self.msg_cache.put(prev.jid, std::mem::take(&mut self.messages));
@@ -355,6 +477,8 @@ impl State {
         if self.open.is_none() {
             return;
         }
+        // Starting to write in a chat reads it.
+        self.read_peeked(tx);
         self.mode = Mode::Insert;
         self.pane = Pane::Chat;
         tx.focus("composer", false);
@@ -363,6 +487,7 @@ impl State {
     pub fn insert_search(&mut self, tx: &mut Tx) {
         self.sched_view = false;
         self.themes.open = false;
+        self.close_shelf();
         self.mode = Mode::Insert;
         self.pane = Pane::List;
         self.search.set_selection(0, self.search.text.len());
@@ -582,7 +707,7 @@ impl State {
         if self.open.is_none() {
             return;
         }
-        let options = rune::FileDialogOptions { title: "Kirim file".into(), ..Default::default() };
+        let options = rune::FileDialogOptions { title: "Send files".into(), ..Default::default() };
         tx.open_files(options, |s: &mut State, result, tx: &mut Tx| {
             if let Ok(Some(files)) = result {
                 s.add_files(&files, tx);
@@ -730,12 +855,51 @@ impl State {
     /// Opens the chat at `i` in the filtered list.
     pub fn open_visible(&mut self, i: usize, insert: bool, tx: &mut Tx) {
         let visible = self.visible();
+        if i >= visible.len() {
+            return self.open_extra(i - visible.len(), insert, tx);
+        }
         if let Some(&ci) = visible.get(i) {
             self.cursor = i;
             let c = &self.chats[ci];
             let (jid, name) = (c.jid.clone(), c.name.clone());
+            // A search has done its work once its chat opens: the whole list comes back.
+            self.search.clear();
             self.open_chat(jid, name, insert, tx);
         }
+    }
+
+    /// Empties the search and puts the cursor back on the open chat.
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+        self.cursor = self.visible().iter().position(|&i| self.is_open(&self.chats[i].jid)).unwrap_or(0);
+    }
+
+    /// Switches to the chat that was open before this one.
+    pub fn alternate_chat(&mut self, tx: &mut Tx) {
+        let Some(jid) = self.last_chat.clone().filter(|j| !self.is_open(j)) else {
+            self.notify("No previous chat", tx);
+            return;
+        };
+        let name = self.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+        let insert = self.mode == Mode::Insert;
+        self.open_chat(jid, name, insert, tx);
+    }
+
+    /// Opens chat number `n` of the list, from 1.
+    pub fn open_nth(&mut self, n: usize, tx: &mut Tx) {
+        let insert = self.mode == Mode::Insert || self.style.is_simple();
+        self.clear_search();
+        self.open_visible(n.saturating_sub(1), insert, tx);
+    }
+
+    /// Starts editing your newest message, if it still can be edited.
+    pub fn edit_last(&mut self, tx: &mut Tx) -> bool {
+        let Some(i) = self.messages.iter().rposition(|m| m.from_me && !m.is_event()) else { return false };
+        if !self.can_edit(i) {
+            return false;
+        }
+        self.start_edit(i, tx);
+        true
     }
 
     /// Moves to the next (`+1`) or previous (`-1`) chat and opens it.
@@ -755,7 +919,9 @@ impl State {
 
     pub fn next_unread(&mut self, tx: &mut Tx) {
         let visible = self.visible();
-        if let Some(i) = visible.iter().position(|&i| (self.chats[i].unread > 0 || self.chats[i].marked_unread) && !self.is_open(&self.chats[i].jid)) {
+        let unread: Vec<bool> = visible.iter().map(|&i| (self.chats[i].unread > 0 || self.chats[i].marked_unread) && !self.is_open(&self.chats[i].jid)).collect();
+        let from = visible.iter().position(|&i| self.is_open(&self.chats[i].jid)).map_or(0, |p| p + 1);
+        if let Some(i) = keys::next_after(&unread, from) {
             self.open_visible(i, false, tx);
         } else {
             self.notify("No unread chats", tx);
@@ -763,6 +929,10 @@ impl State {
     }
 
     pub fn send_draft(&mut self, tx: &mut Tx) {
+        // "/+word text" saves a reply instead of sending one.
+        if self.attachments.is_empty() && self.forward.is_none() && self.editing.is_none() && self.run_typed(tx) {
+            return;
+        }
         let text = self.draft.text.trim().to_owned();
         let Some(open) = &self.open else { return };
         if let Some(f) = self.forward.clone() {
@@ -770,7 +940,14 @@ impl State {
                 self.notify("Not connected. Messages can't be sent yet.", tx);
                 return;
             }
-            self.send(Command::Forward { jid: open.jid.clone(), from: f.from, id: f.id, text });
+            // What was sent before goes first, and the text follows the last message forwarded.
+            let jid = open.jid.clone();
+            self.flush_held(tx);
+            let ids: Vec<String> = std::iter::once(f.id).chain(f.more).collect();
+            let last = ids.len() - 1;
+            for (i, id) in ids.into_iter().enumerate() {
+                self.send(Command::Forward { jid: jid.clone(), from: f.from.clone(), id, text: if i == last { text.clone() } else { String::new() } });
+            }
             self.take_composer();
             tx.scroll_to_bottom("messages");
             return;
@@ -782,6 +959,7 @@ impl State {
             }
             // The draft becomes the first file's caption, as in WhatsApp.
             let jid = open.jid.clone();
+            self.flush_held(tx);
             let mut reply = self.reply.take().unwrap_or_default();
             let mut caption = text;
             let mut mentions = self.take_tags(&mut caption);
@@ -803,40 +981,33 @@ impl State {
         }
         let jid = open.jid.clone();
         match self.editing.take() {
-            Some(id) => self.send(Command::Edit { jid, id, text }),
+            Some(id) => {
+                let mut text = text;
+                let mentions = self.take_tags(&mut text);
+                self.flush_held(tx);
+                self.send(Command::Edit { jid, id, text, mentions });
+            }
             None => {
                 let reply = self.reply.take().unwrap_or_default();
                 let mut text = text;
                 let mentions = self.take_tags(&mut text);
-                self.send(Command::Send { jid, text, reply, mentions });
+                self.send_text(local::Held { jid, text, reply, mentions }, tx);
             }
         }
         self.draft.clear();
         tx.scroll_to_bottom("messages");
     }
 
+    /// The number typed in the search, when it reads as one and no chat matches it.
+    pub fn new_number(&self) -> Option<String> {
+        format::phone_query(&self.search.text).filter(|_| self.visible().is_empty())
+    }
+
+    /// Looks the typed number up on WhatsApp; `Event::Resolved` opens its chat.
     pub fn start_new_chat(&mut self, tx: &mut Tx) {
-        let phone = self.phone.text.trim().to_owned();
-        if phone.is_empty() || self.checking {
-            return;
-        }
+        let Some(phone) = self.new_number().filter(|_| !self.checking) else { return };
         self.checking = true;
         self.send(Command::Start { phone });
-        tx.instant();
-    }
-
-    pub fn close_dialog(&mut self, tx: &mut Tx) {
-        self.dialog = None;
-        self.checking = false;
-        self.rest(self.pane, tx);
-    }
-
-    pub fn show_dialog(&mut self, d: Dialog, tx: &mut Tx) {
-        if matches!(d, Dialog::NewChat) {
-            self.phone.clear();
-            self.checking = false;
-        }
-        self.dialog = Some(d);
         tx.instant();
     }
 
@@ -847,7 +1018,15 @@ impl State {
 
     pub fn logout(&mut self, tx: &mut Tx) {
         self.send(Command::Logout);
-        self.dialog = None;
+        self.ask = None;
+        self.help_view = false;
+        self.last_chat = None;
+        self.contacts.clear();
+        self.hits.clear();
+        self.voice = None;
+        self.close_shelf();
+        self.marks.clear();
+        self.held = None;
         self.open = None;
         self.linked = false;
         self.chats.clear();
@@ -873,7 +1052,7 @@ impl State {
     pub fn set_focused(&mut self, on: bool) {
         if self.focused != on {
             self.focused = on;
-            if let (true, Some(open)) = (on, &self.open) {
+            if let (true, false, Some(open)) = (on, self.peeking, &self.open) {
                 notify::clear(&open.jid);
             }
             self.send(Command::Focus { on });
@@ -915,17 +1094,25 @@ impl State {
                     && let Some(c) = self.chats.iter_mut().find(|c| c.jid == o.jid)
                 {
                     o.name.clone_from(&c.name);
-                    if self.focused {
+                    if self.focused && !self.peeking {
                         c.unread = 0;
                     }
                 }
                 self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
                 self.sync_images();
+                self.chats_changed(tx);
             }
             Event::History { jid, messages } => {
                 if self.is_open(&jid) {
                     let viewing = self.viewer.as_ref().and_then(|v| self.messages.get(v.idx)).map(|m| m.id.clone());
                     self.messages = messages;
+                    self.older = find::Older::Idle;
+                    self.detached = false;
+                    self.jump = None;
+                    let unread = std::mem::take(&mut self.unread_pending);
+                    if let Some(first) = unread_start(&self.messages, unread) {
+                        self.unread_mark = Some((self.messages[first].id.clone(), unread));
+                    }
                     // The photo open keeps its message; its index moves with the new list.
                     match viewing.and_then(|id| self.messages.iter().position(|m| m.id == id)) {
                         Some(i) => self.viewer.iter_mut().for_each(|v| v.idx = i),
@@ -939,10 +1126,14 @@ impl State {
                     tx.scroll_to_bottom_instant("messages");
                 }
             }
-            Event::Msg { jid, msg, new } => {
+            Event::Msg { jid, msg, new, mention } => {
                 // Notify unless the chat is in front of you; a revoked or empty message says nothing.
-                if new && (!self.focused || !self.is_open(&jid)) && msg.kind != "revoked" {
+                let elsewhere = !self.focused || !self.is_open(&jid) || self.peeking;
+                if new && elsewhere && msg.kind != "revoked" && self.local.rings(&jid, mention, &msg.text, organize::hour()) {
                     notify::post(self.chats.iter().find(|c| c.jid == jid), &jid, &msg, self.sensor);
+                }
+                if new && elsewhere && mention {
+                    self.mentioned(&jid, tx);
                 }
                 self.typing.remove(&jid);
                 if !self.is_open(&jid) {
@@ -953,15 +1144,36 @@ impl State {
                 }
                 match self.messages.iter().rposition(|m| m.id == msg.id) {
                     Some(i) => {
-                        // A file asked for shows once its download lands.
-                        if !msg.file.is_empty() && self.messages[i].file.is_empty() && self.downloading.remove(&msg.id) {
+                        // A file asked for shows once its download lands; a voice message plays.
+                        let landed = !msg.file.is_empty() && self.messages[i].file.is_empty() && self.downloading.remove(&msg.id);
+                        if landed && !msg.is_audio() {
                             self.show_file(&msg.file, &msg.line(), tx);
                         }
+                        let play = landed && msg.is_audio();
                         self.messages[i] = msg;
+                        if play {
+                            self.play_voice(i, tx);
+                        }
+                    }
+                    // Far back in the chat: a new message doesn't join what's shown there.
+                    None if self.detached => {
+                        if msg.from_me {
+                            self.go_latest(tx);
+                        } else {
+                            self.below += 1;
+                        }
                     }
                     None => {
                         let mine = msg.from_me;
                         let at_end = self.msel.is_some_and(|i| i + 1 == self.messages.len());
+                        // Reading further up: the message is counted, not scrolled to.
+                        if !mine && self.msg_range.end < self.messages.len() {
+                            self.below += 1;
+                        }
+                        if mine {
+                            self.unread_mark = None;
+                            self.below = 0;
+                        }
                         self.messages.push(msg);
                         if at_end {
                             self.msel = Some(self.messages.len() - 1);
@@ -981,8 +1193,12 @@ impl State {
                     self.typing.remove(&jid);
                 }
             }
+            Event::Older { jid, messages, more } => self.older(jid, messages, more),
+            Event::Around { jid, id, messages, newer } => self.around(jid, id, messages, newer, tx),
+            Event::Found { query, items } => self.found(query, items),
+            Event::Contacts { items } => self.contacts = items,
+            Event::Gallery { jid, part, items } => self.gallery_arrived(jid, part, items),
             Event::Resolved { jid, name } => {
-                self.dialog = None;
                 self.checking = false;
                 self.search.clear();
                 self.open_chat(jid, name, true, tx);
@@ -1015,6 +1231,13 @@ impl State {
             }
         }
     }
+}
+
+/// Where the unread messages of a chat start: the `unread` newest ones, when they are all
+/// someone else's. `None` when there are none, or more than what's loaded.
+fn unread_start(messages: &[Msg], unread: u32) -> Option<usize> {
+    let first = messages.len().checked_sub(unread as usize).filter(|_| unread > 0)?;
+    messages[first..].iter().all(|m| !m.from_me).then_some(first)
 }
 
 /// Runs at frame start: loads photos, notices decoded ones, and clears an expired toast.
@@ -1072,6 +1295,15 @@ mod tests {
         assert_eq!(text, "halo @Jordan Lee dan @Ana, cc @Jordan. mail a@ana.id @anas");
         let jids: Vec<_> = tags.iter().map(|m| m.jid.as_str()).collect();
         assert_eq!(jids, ["2@lid", "1@lid", "3@lid"]);
+    }
+
+    #[test]
+    fn the_unread_line_sits_above_the_first_unread_message() {
+        let m = |me: bool| Msg { from_me: me, ..Default::default() };
+        assert_eq!(unread_start(&[m(true), m(false), m(false)], 2), Some(1));
+        assert_eq!(unread_start(&[m(true), m(false)], 0), None);
+        assert_eq!(unread_start(&[m(false)], 5), None, "more unread than loaded");
+        assert_eq!(unread_start(&[m(false), m(true), m(false)], 2), None, "your own reply means they were read");
     }
 
     #[test]
@@ -1171,7 +1403,7 @@ mod tests {
             s.open_chat(budi.into(), "Budi".into(), false, tx);
             s.messages = vec![long("m1")];
             s.start_forward(0, tx);
-            assert!(s.dialog.is_none() && s.picking.is_some());
+            assert!(s.ask.is_none() && s.picking.is_some());
         });
         rt.frame(1.0 / 60.0);
         rt.click(&format!("chat/{ana}"));
@@ -1235,7 +1467,7 @@ mod tests {
         assert!(press(&mut rt, rune::Key::Text("s".into())));
         rt.update(|s, tx| {
             assert_eq!(s.draft.text, "s");
-            assert!(s.toast.is_none() && s.dialog.is_none());
+            assert!(s.toast.is_none() && s.ask.is_none());
             assert_eq!(tx.focused(), Some("composer"));
         });
         assert!(!press(&mut rt, rune::Key::Text("i".into())), "the focused field types by itself");
@@ -1364,8 +1596,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.click("style/Vim");
         rt.update(|s, tx| {
-            assert!(s.style == Style::Vim);
-            s.close_dialog(tx);
+            assert!(s.style == Style::Vim && s.help_view);
+            s.toggle_help(tx);
         });
         rt.frame(1.0 / 60.0);
         assert!(!shows(&rt, "msg-menu/m1") && shows(&rt, "mode"));
@@ -1387,6 +1619,408 @@ mod tests {
         });
     }
 
+    /// A Vim-style app with two chats, the first open on two of your own messages.
+    fn vim_app() -> rune::Runtime<State> {
+        let mut rt = app();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        rt.update(|s, tx| {
+            let chat = |jid: &str, name: &str| Chat { jid: jid.into(), name: name.into(), ..Default::default() };
+            s.chats = vec![chat("1@s.whatsapp.net", "Budi"), chat("2@s.whatsapp.net", "Ana")];
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), false, tx);
+            s.messages = vec![
+                Msg { id: "m1".into(), ts: now - 60, text: "halo".into(), ..Default::default() },
+                Msg { id: "m2".into(), ts: now - 30, text: "siap".into(), from_me: true, status: 2, ..Default::default() },
+            ];
+            s.normal(Pane::Chat, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn key(c: &str) -> rune::Key {
+        rune::Key::Text(c.into())
+    }
+
+    #[test]
+    fn escape_never_drops_files_or_closes_the_chat() {
+        let mut rt = vim_app();
+        rt.update(|s, tx| {
+            s.attachments = vec!["/etc/hosts".into()];
+            s.start_reply(0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        for _ in 0..6 {
+            press(&mut rt, rune::Key::Escape);
+        }
+        rt.update(|s, _| {
+            assert!(s.reply.is_none(), "Escape drops a reply");
+            assert_eq!(s.attachments.len(), 1, "Escape dropped the files");
+            assert!(s.is_open("1@s.whatsapp.net") && s.pane == Pane::List, "Escape stops at the chat list");
+        });
+        // An edit that changed stays too; `Space d` drops it all.
+        rt.update(|s, tx| {
+            s.start_edit(1, tx);
+            s.draft.replace_text("siap, tak cek");
+        });
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.editing.is_some() && s.draft.text == "siap, tak cek"));
+        press(&mut rt, key(" "));
+        press(&mut rt, key("d"));
+        rt.update(|s, _| assert!(s.editing.is_none() && s.attachments.is_empty() && s.draft.text.is_empty()));
+    }
+
+    #[test]
+    fn deleting_and_sending_now_wait_for_their_own_key() {
+        let mut rt = vim_app();
+        rt.update(|s, _| s.pane = Pane::List);
+        // `dd` asks in line. Enter opens chats, so it must not be a yes.
+        press(&mut rt, key("d"));
+        press(&mut rt, key("d"));
+        rt.update(|s, _| assert!(s.ask.as_ref().is_some_and(|a| a.what == ask::What::DeleteChat && !a.in_chat)));
+        press(&mut rt, rune::Key::Enter);
+        press(&mut rt, key("s"));
+        rt.update(|s, _| assert!(s.ask.is_some() && s.toast.is_none(), "another key answered or acted"));
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.ask.is_none() && s.is_open("1@s.whatsapp.net")));
+        // In the scheduled list `s` is "send now", and `s` archives one view away: it asks.
+        rt.update(|s, _| {
+            s.scheduled = vec![Scheduled { id: "s1".into(), jid: "2@s.whatsapp.net".into(), text: "pagi".into(), state: "waiting".into(), ..Default::default() }];
+            s.toggle_sched_view();
+        });
+        press(&mut rt, key("s"));
+        rt.update(|s, _| assert!(s.ask.as_ref().is_some_and(|a| a.what == ask::What::SendNow && a.id == "s1")));
+        press(&mut rt, key("n"));
+        press(&mut rt, key("x"));
+        rt.update(|s, _| assert!(s.ask.as_ref().is_some_and(|a| a.what == ask::What::DeleteSched)));
+        press(&mut rt, key("y"));
+        rt.update(|s, _| assert!(s.ask.is_none() && s.toast.as_ref().is_some_and(|(t, _)| t == "Schedule deleted")));
+        // A message asks above the composer, and only for whom it can still be deleted.
+        rt.update(|s, tx| {
+            s.toggle_sched_view();
+            s.normal(Pane::Chat, tx);
+            s.msel = Some(0);
+        });
+        press(&mut rt, key("d"));
+        press(&mut rt, key("d"));
+        rt.update(|s, _| assert!(s.ask.as_ref().is_some_and(|a| a.in_chat && a.what == ask::What::DeleteMsg { everyone: false })));
+        press(&mut rt, key("e"));
+        rt.update(|s, _| assert!(s.ask.is_some(), "someone else's message can't be deleted for everyone"));
+        press(&mut rt, key("m"));
+        rt.update(|s, _| assert!(s.ask.is_none()));
+    }
+
+    #[test]
+    fn a_search_ends_when_its_chat_opens() {
+        let mut rt = vim_app();
+        press(&mut rt, key("/"));
+        rt.update(|s, _| s.search.replace_text("ana"));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, rune::Key::Enter);
+        rt.update(|s, _| {
+            assert!(s.is_open("2@s.whatsapp.net") && s.search.text.is_empty());
+            assert_eq!(s.visible().len(), 2, "the list stayed filtered");
+            assert_eq!(s.cursor, 1);
+            assert_eq!(s.last_chat.as_deref(), Some("1@s.whatsapp.net"));
+        });
+        // Back to the chat before, and Escape in a search empties it.
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, key(" "));
+        press(&mut rt, key(" "));
+        rt.update(|s, _| assert!(s.is_open("1@s.whatsapp.net")));
+        press(&mut rt, key("/"));
+        rt.update(|s, _| s.search.replace_text("zzz"));
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.search.text.is_empty() && s.cursor == 0));
+        // A number no chat matches starts a new chat instead of a dialog.
+        rt.update(|s, _| s.search.replace_text("+62 812 5550 142"));
+        rt.update(|s, tx| {
+            assert_eq!(s.new_number().as_deref(), Some("+628125550142"));
+            s.start_new_chat(tx);
+            assert!(s.checking);
+        });
+    }
+
+    #[test]
+    fn up_edits_the_last_message() {
+        let mut rt = vim_app();
+        press(&mut rt, key("i"));
+        rt.update(|_, tx| assert_eq!(tx.focused(), Some("composer")));
+        assert!(press(&mut rt, rune::Key::Up));
+        rt.update(|s, _| assert!(s.editing.as_deref() == Some("m2") && s.draft.text == "siap"));
+        // Unchanged, Escape leaves the edit; the caret stays free with text typed.
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, tx| {
+            assert!(s.editing.is_none() && s.draft.text.is_empty());
+            s.insert_composer(tx);
+            s.draft.replace_text("x");
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!press(&mut rt, rune::Key::Up), "Up moves the caret once there is text");
+    }
+
+    #[test]
+    fn chats_are_organised_in_keely_alone() {
+        let mut rt = vim_app();
+        let ana = "2@s.whatsapp.net";
+        rt.update(|s, _| {
+            s.chats[1].needs_reply = true;
+            s.chats[1].last_ts = 10;
+            s.chats_rev += 1;
+            s.pane = Pane::List;
+        });
+        // Tab goes through the filters; Reply shows who waits.
+        press(&mut rt, rune::Key::Tab);
+        rt.update(|s, _| assert!(s.filter == local::Filter::Unread && s.visible().is_empty()));
+        press(&mut rt, rune::Key::Tab);
+        rt.update(|s, _| assert_eq!(s.cursor_chat().map(|(j, _)| j).as_deref(), Some(ana)));
+        // Handled: it leaves the filter without a word to WhatsApp.
+        press(&mut rt, key(" "));
+        press(&mut rt, key("h"));
+        rt.update(|s, _| assert!(s.visible().is_empty() && s.local.handled.contains_key(ana)));
+        rt.update(|s, _| {
+            s.set_filter(local::Filter::All);
+            s.cursor = 1;
+        });
+        press(&mut rt, key(" "));
+        press(&mut rt, key("m"));
+        rt.update(|s, _| assert!(s.local.muted(ana)));
+        // `Space z` waits for when; the reminder brings the chat back to Reply later.
+        press(&mut rt, key(" "));
+        press(&mut rt, key("z"));
+        rt.update(|s, _| assert_eq!(s.pending, "z"));
+        press(&mut rt, key("1"));
+        rt.update(|s, _| {
+            let at = s.local.snoozed[ana];
+            assert!(at > organize::now() + 3500 && s.pending.is_empty());
+            assert!(s.local.waiting(&s.chats[1], at) && !s.local.waiting(&s.chats[1], at - 1));
+        });
+        // A saved reply: "/+word text" saves it, "/word" offers it.
+        rt.update(|s, tx| {
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
+            s.draft.replace_text("/+pagi pagi mas, izin update");
+            s.send_draft(tx);
+            assert!(s.draft.text.is_empty() && s.local.snippets["pagi"] == "pagi mas, izin update");
+            s.draft.replace_text("/pa");
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(press(&mut rt, rune::Key::Tab));
+        rt.update(|s, _| assert_eq!(s.draft.text, "pagi mas, izin update"));
+    }
+
+    #[test]
+    fn a_search_finds_messages_and_contacts_and_jumps_far_back() {
+        let mut rt = vim_app();
+        let ana = "2@s.whatsapp.net";
+        let msg = |id: &str, ts: i64| Msg { id: id.into(), ts, text: format!("pesan {id}"), ..Default::default() };
+        press(&mut rt, key("/"));
+        rt.update(|s, tx| {
+            s.search.replace_text("invoice");
+            s.search_changed(tx);
+            s.apply(Event::Contacts { items: vec![Member { jid: "9@s.whatsapp.net".into(), name: "Invoice Desk".into() }] }, tx);
+            s.apply(Event::Found { query: "old text".into(), items: vec![Hit { jid: ana.into(), name: "Ana".into(), msg: msg("x", 1) }] }, tx);
+            assert!(s.hits.is_empty(), "results for another text were shown");
+            s.apply(Event::Found { query: "invoice".into(), items: vec![Hit { jid: ana.into(), name: "Ana".into(), msg: msg("old", 50) }] }, tx);
+            // No chat is named "invoice": the list is the contact, then the message.
+            assert_eq!(s.extras(), [find::Extra::Contact(0), find::Extra::Hit(0)]);
+            assert_eq!(s.list_len(), 2);
+        });
+        rt.frame(1.0 / 60.0);
+        // Down to the message, Enter opens its chat and asks for the messages around it.
+        press(&mut rt, rune::Key::Down);
+        press(&mut rt, rune::Key::Enter);
+        rt.update(|s, tx| {
+            assert!(s.is_open(ana) && s.search.text.is_empty());
+            let around = vec![msg("older", 40), msg("old", 50), msg("newer", 60)];
+            s.apply(Event::Around { jid: ana.into(), id: "old".into(), messages: around, newer: true }, tx);
+            assert_eq!((s.msel, s.detached), (Some(1), true));
+            // A message that arrives now is counted, not appended to the old ones.
+            s.apply(Event::Msg { jid: ana.into(), msg: msg("fresh", 999), new: true, mention: false }, tx);
+            assert_eq!((s.messages.len(), s.below), (3, 1));
+            // The page before what's loaded goes on top, and the selection stays on its message.
+            s.load_older();
+            assert_eq!(s.older, find::Older::Loading);
+            s.apply(Event::Older { jid: ana.into(), messages: vec![msg("first", 10), msg("older", 40)], more: false }, tx);
+            assert_eq!(s.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["first", "older", "old", "newer"]);
+            assert_eq!((s.msel, s.older), (Some(2), find::Older::End));
+            // The chat's recent messages bring it back to its end.
+            s.apply(Event::History { jid: ana.into(), messages: vec![msg("newer", 60), msg("fresh", 999)] }, tx);
+            assert!(!s.detached && s.older == find::Older::Idle);
+        });
+    }
+
+    #[test]
+    fn a_click_selects_a_message_and_still_opens_its_link() {
+        let mut rt = vim_app();
+        rt.update(|s, _| {
+            s.messages[0].text = "cek https://a.id ya".into();
+            s.msel = Some(1);
+        });
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("https://a.id").expect("the link is pressable");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), ["https://a.id"]);
+        // Beside the link, the press picks the message for the keys.
+        rt.click("msg/m1");
+        rt.update(|s, _| assert_eq!(s.msel, Some(0)));
+    }
+
+    #[test]
+    fn a_peek_leaves_the_chat_unread_until_you_type() {
+        let mut rt = vim_app();
+        let ana = "2@s.whatsapp.net";
+        rt.update(|s, _| {
+            s.chats[1].unread = 2;
+            s.chats_rev += 1;
+            s.pane = Pane::List;
+            s.cursor = 1;
+        });
+        press(&mut rt, key("L"));
+        rt.update(|s, tx| {
+            assert!(s.is_open(ana) && s.peeking);
+            assert_eq!(s.chats[1].unread, 2, "a peek read the chat");
+            // The list comes again from the bridge: still unread, and the line shows where.
+            let msgs = vec![Msg { id: "a".into(), ts: 1, ..Default::default() }, Msg { id: "b".into(), ts: 2, ..Default::default() }, Msg { id: "c".into(), ts: 3, ..Default::default() }];
+            s.apply(Event::History { jid: ana.into(), messages: msgs }, tx);
+            let chats = s.chats.clone();
+            s.apply(Event::Chats { chats }, tx);
+            assert_eq!(s.chats[1].unread, 2);
+            assert_eq!(s.unread_mark, Some(("b".into(), 2)));
+        });
+        // Typing in it reads it.
+        press(&mut rt, key("i"));
+        rt.update(|s, _| assert!(!s.peeking && s.chats[1].unread == 0));
+    }
+
+    #[test]
+    fn a_sent_message_can_be_taken_back() {
+        let mut rt = vim_app();
+        rt.update(|s, tx| {
+            s.insert_composer(tx);
+            s.draft.replace_text("halo");
+            s.send_draft(tx);
+            // It waits, and is on disk in case the app closes meanwhile.
+            assert!(s.held.is_some() && s.local.outbox.len() == 1 && s.draft.text.is_empty());
+            assert!(s.undo_send(tx));
+            assert!(s.draft.text == "halo" && s.held.is_none() && s.local.outbox.is_empty());
+            // The next send lets the one before it go first.
+            s.send_draft(tx);
+            s.draft.replace_text("lagi");
+            s.send_draft(tx);
+            assert_eq!(s.held.as_ref().map(|(h, _)| h.text.as_str()), Some("lagi"));
+            s.flush_held(tx);
+            // Turned off, a message goes at once.
+            s.draft.replace_text("/undo off");
+            s.send_draft(tx);
+            s.draft.replace_text("halo");
+            s.send_draft(tx);
+            assert!(s.local.no_undo && s.held.is_none());
+        });
+        // One still held when the app closed comes back as a draft, not as a late message.
+        let dir = std::env::temp_dir().join(format!("keely-held-{}", std::process::id()));
+        let path = dir.join("local.json");
+        let mut left = local::Local::default();
+        left.outbox = vec![local::Held { jid: "2@s.whatsapp.net".into(), text: "belum terkirim".into(), ..Default::default() }];
+        local::save(&path, &left).unwrap();
+        let mut again = app();
+        again.update(|s, tx| {
+            s.load_local(path.clone(), tx);
+            assert!(s.local.outbox.is_empty() && s.held.is_none());
+            assert_eq!(s.drafts["2@s.whatsapp.net"].text, "belum terkirim");
+        });
+        assert!(local::load(&path).outbox.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mention_marks_its_chat_until_it_is_opened() {
+        let mut rt = vim_app();
+        let ana = "2@s.whatsapp.net";
+        rt.update(|s, tx| {
+            s.local.toggle_mute(ana);
+            let msg = Msg { id: "x".into(), text: "@Benny cek ya".into(), ..Default::default() };
+            s.apply(Event::Msg { jid: ana.into(), msg: msg.clone(), new: true, mention: false }, tx);
+            assert!(s.local.mentioned.is_empty());
+            s.apply(Event::Msg { jid: ana.into(), msg, new: true, mention: true }, tx);
+            assert!(s.local.mentioned.contains(ana));
+            s.set_filter(local::Filter::Mentions);
+            assert_eq!(s.cursor_chat().map(|(j, _)| j).as_deref(), Some(ana));
+            s.open_chat(ana.into(), "Ana".into(), false, tx);
+            assert!(s.local.mentioned.is_empty());
+        });
+    }
+
+    #[test]
+    fn several_messages_are_picked_and_one_is_saved() {
+        let mut rt = vim_app();
+        let pick_both = |rt: &mut rune::Runtime<State>| {
+            for i in 0..2 {
+                rt.update(|s, _| s.msel = Some(i));
+                press(rt, key("v"));
+            }
+        };
+        pick_both(&mut rt);
+        rt.update(|s, _| assert_eq!(s.marks.len(), 2));
+        // `f` forwards them together, in their order.
+        press(&mut rt, key("f"));
+        rt.update(|s, _| {
+            let f = s.picking.as_ref().expect("a forward waits for its chat");
+            assert_eq!((f.id.as_str(), f.more.as_slice(), f.line.as_str()), ("m1", &["m2".to_owned()][..], "2 messages"));
+            assert!(s.marks.is_empty());
+        });
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, tx| s.normal(Pane::Chat, tx));
+        // `dd` asks once for all of them, under the last, and only for this account.
+        pick_both(&mut rt);
+        press(&mut rt, key("d"));
+        press(&mut rt, key("d"));
+        rt.update(|s, _| {
+            let a = s.ask.as_ref().expect("it asks");
+            assert_eq!((a.id.as_str(), a.more.as_slice(), &a.what), ("m2", &["m1".to_owned()][..], &ask::What::DeleteMsg { everyone: false }));
+        });
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.ask.is_none() && s.marks.is_empty(), "Escape lets go of the picks"));
+        // `Space b` saves the message; the saved list opens its chat at it.
+        rt.update(|s, _| s.msel = Some(0));
+        press(&mut rt, key(" "));
+        press(&mut rt, key("b"));
+        rt.update(|s, _| assert!(s.local.is_saved("1@s.whatsapp.net", "m1")));
+        // `Space z` in a chat is a reminder for the message, which saves it too.
+        rt.update(|s, _| s.msel = Some(1));
+        press(&mut rt, key(" "));
+        press(&mut rt, key("z"));
+        press(&mut rt, key("1"));
+        rt.update(|s, _| assert!(s.local.saved[0].id == "m2" && s.local.saved[0].remind.is_some() && s.local.snoozed.is_empty()));
+        press(&mut rt, key(" "));
+        press(&mut rt, key("B"));
+        rt.update(|s, _| assert!(s.shelf == Some(shelf::Shelf::Saved) && s.shelf_len() == 2 && s.pane == Pane::List));
+        press(&mut rt, key("j"));
+        press(&mut rt, key("x"));
+        rt.update(|s, _| assert!(s.local.saved.len() == 1 && s.local.saved[0].id == "m2"));
+        press(&mut rt, rune::Key::Enter);
+        rt.update(|s, _| assert_eq!(s.msel, Some(1)));
+        // A gallery asks the bridge for its part; Tab moves to the next one.
+        press(&mut rt, key(" "));
+        press(&mut rt, key("g"));
+        rt.update(|s, tx| {
+            let photo = Msg { id: "p".into(), kind: "image".into(), ..Default::default() };
+            s.apply(Event::Gallery { jid: "1@s.whatsapp.net".into(), part: "docs".into(), items: vec![photo.clone()] }, tx);
+            assert!(s.gallery.is_empty(), "another part's answer was shown");
+            s.apply(Event::Gallery { jid: "1@s.whatsapp.net".into(), part: "media".into(), items: vec![photo] }, tx);
+            assert_eq!(s.shelf_len(), 1);
+        });
+        press(&mut rt, rune::Key::Tab);
+        rt.update(|s, _| assert!(matches!(&s.shelf, Some(shelf::Shelf::Gallery { part: shelf::Part::Docs, .. })) && s.gallery.is_empty()));
+        press(&mut rt, rune::Key::Escape);
+        rt.update(|s, _| assert!(s.shelf.is_none()));
+    }
+
     #[test]
     fn a_long_message_opens_at_its_end() {
         let mut rt = app();
@@ -1401,7 +2035,7 @@ mod tests {
             assert!((opened - rest).abs() < 1.0 && rest < 720.0, "{jid} opened with its end at {opened}, then moved to {rest}");
         }
         // A long message that arrives while the chat is open glides in, not for seconds.
-        rt.update(|s, tx| s.apply(Event::Msg { jid: "1@s.whatsapp.net".into(), msg: long("new"), new: true }, tx));
+        rt.update(|s, tx| s.apply(Event::Msg { jid: "1@s.whatsapp.net".into(), msg: long("new"), new: true, mention: false }, tx));
         for _ in 0..120 {
             rt.frame(1.0 / 60.0);
         }
@@ -1417,6 +2051,10 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     s.sync_images();
     s.sync_thumbs();
     let mut changed = s.finish_copy(tx);
+    changed |= s.check_reminders(tx);
+    changed |= s.tick_voice(tx);
+    changed |= s.tick_search();
+    changed |= s.tick_held(tx);
     let ready = s.imgs.values().chain(s.avatars.values()).filter(|i| i.is_ready()).count()
         + s.thumbs.values().filter(|t| t.image().is_some()).count()
         + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize;
@@ -1518,6 +2156,7 @@ fn main() {
             s.settings = Some(path);
             s.style = saved.style;
             s.load_themes(saved.theme, tx);
+            s.load_local(bridge::data_dir().join("local.json"), tx);
         });
         start_bridge(handle.clone());
     })

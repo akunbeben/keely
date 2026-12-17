@@ -5,15 +5,17 @@ use rune::{Color, Cx, El, InlineBox, Link, PointerPress, ScrollSpec, SurfaceFit,
 use crate::bridge::{Chat, Msg};
 use crate::format::{self, Colors};
 use crate::theme::{Pal, avatar, pal, ty};
-use crate::{Conn, Dialog, Mode, Pane, State, fmt, icons, keys};
+use crate::{Conn, Mode, Pane, State, fmt, icons, keys};
 
 /// Height of the titlebar band the app draws.
 pub const BAR: f32 = 56.0;
 const SIDEBAR: f32 = 340.0;
 /// A chat row's height in the list.
-const ROW_H: f32 = 68.0;
+const ROW_H: f32 = 64.0;
 /// Height of the composer's field and its round buttons.
-const COMPOSER_H: f32 = 52.0;
+const COMPOSER_H: f32 = 44.0;
+/// Room an incoming group message leaves for its sender's picture.
+const SENDER_W: f32 = 34.0;
 /// Widest a photo shows in a bubble.
 const PHOTO_W: f32 = 330.0;
 
@@ -31,8 +33,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let insets = cx.chrome_insets();
         root = root.child(viewer(s, &p, insets.leading, insets.trailing));
     }
-    if let Some(d) = &s.dialog {
-        root = root.child(crate::dialogs::view(s, d, &p));
+    if s.help_view {
+        root = root.child(crate::help::view(s, &p));
     }
     if let Some((msg, _)) = &s.toast {
         root = root.child(toast(msg, &p));
@@ -119,7 +121,7 @@ fn status_pill(s: &State, p: &Pal) -> El {
 /// The Vim status line pill: the mode, and any count or operator waiting for a motion.
 fn mode_pill(s: &State, p: &Pal) -> El {
     let (label, fill, fg) = match s.mode {
-        Mode::Normal => ("NORMAL", p.accent, p.on_accent),
+        Mode::Normal => ("NORMAL", p.field, p.muted),
         Mode::Insert => ("INSERT", p.tick_read, crate::vscode::readable(Color::srgb(0x06131c), p.tick_read, 4.5)),
     };
     let mut r = row().key("mode").gap(8.0).center_y().child(
@@ -152,6 +154,52 @@ fn picking(s: &State, p: &Pal) -> El {
     )
 }
 
+/// A number typed in the search that no chat matches: a row that starts a chat with it.
+fn new_number(s: &State, p: &Pal) -> El {
+    if !s.visible().is_empty() || s.themes.open {
+        return el();
+    }
+    let (label, sub, ready) = match format::typed_number(&s.search.text) {
+        Some(format::Typed::Number(n)) => (if s.checking { "Checking…".to_owned() } else { format::name(&n, s.sensor) }, None, !s.checking),
+        Some(format::Typed::Local) => ("Add the country code".to_owned(), Some("+62 812…"), false),
+        None => return el(),
+    };
+    let mut r = row().key("new-number").role("button").label(label.clone()).w_full().h(48.0).px(12.0).gap(12.0).center_y().radius(10.0).fill(p.field)
+        .child(el().size(30.0, 30.0).radius(15.0).center().fill(p.selected).child(icons::plus(p.accent)))
+        .child(text(label).font(ty::NAME).color(if ready { p.text } else { p.muted }).truncate().grow(1.0).shrink());
+    if let Some(sub) = sub {
+        r = r.child(text(sub).font(ty::META).color(p.faint));
+    }
+    if ready {
+        if !s.style.is_simple() {
+            r = r.child(kbd("Enter", p));
+        }
+        r = r.hover_fill(p.hover).on_press(|s: &mut State, tx: &mut Tx| s.start_new_chat(tx));
+    }
+    row().w_full().px(12.0).pb(10.0).child(r)
+}
+
+/// What can follow the key that waits for another, above the mode line.
+fn which_key(s: &State, p: &Pal) -> El {
+    let Some(prefix) = s.pending.chars().last().filter(|c| !c.is_ascii_digit()) else { return el() };
+    let hints = keys::hints(prefix, s.pane == Pane::List, s.composing(), s.held.is_some());
+    if hints.is_empty() || s.style.is_simple() {
+        return el();
+    }
+    let mut list = col().w_full().gap(1.0);
+    for (k, what) in hints {
+        list = list.child(
+            row().w_full().h(26.0).gap(12.0).center_y()
+                .child(text(what).font(ty::PREVIEW).color(p.text).grow(1.0).shrink().truncate())
+                .child(kbd(k, p)),
+        );
+    }
+    row().key("which-key").w_full().px(12.0).pb(10.0).child(
+        list.px(12.0).py(8.0).radius(12.0).fill(p.field).border(1.0, p.line).shadow(6.0, 18.0, p.shadow.alpha(0.3))
+            .transition(Transition::offset(0.0, 6.0)),
+    )
+}
+
 fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let inset = cx.chrome_insets().leading;
     let header = row()
@@ -177,13 +225,13 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                 .hover_fill(p.hover)
                 .no_window_drag()
                 .child(icons::plus(p.muted))
-                .on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::NewChat, tx)),
+                .on_press(|s: &mut State, tx: &mut Tx| s.insert_search(tx)),
         );
 
     let field = text_input(&s.search, ty::BODY)
         .key("search")
-        .label("Search chats")
-        .placeholder("Search chats", p.faint)
+        .label("Search chats or type a number")
+        .placeholder("Search or type a number", p.faint)
         .color(p.text)
         .caret_color(p.accent)
         .grow(1.0)
@@ -191,7 +239,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .h(38.0)
         .align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.search)
-        .on_input_change(|s: &mut State, _: &mut Tx| s.cursor = 0)
+        .on_input_change(|s: &mut State, tx: &mut Tx| s.search_changed(tx))
         .on_focus_change(|s: &mut State, on, _: &mut Tx| s.field_focus(Pane::List, on));
     let search = row().w_full().px(12.0).pb(10.0).child(
         row()
@@ -213,7 +261,10 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let visible = s.visible();
     let list_active = s.pane == Pane::List;
     let pal = *p;
-    let body = if s.themes.open {
+    let now = crate::organize::now();
+    let body = if let Some(shelf) = &s.shelf {
+        crate::shelf::list(s, shelf, p)
+    } else if s.themes.open {
         crate::themes::list(s, cx.system_dark(), p)
     } else if s.sched_view {
         col().key("sched-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
@@ -223,13 +274,25 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         col().w_full().grow(1.0).center().gap(6.0).padding(24.0)
             .child(text("No chats yet").font(ty::NAME).color(p.muted))
             .child(if s.style.is_simple() {
-                button("first-chat", "New chat", None, Btn::Primary, p).on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::NewChat, tx))
+                button("first-chat", "New chat", None, Btn::Primary, p).on_press(|s: &mut State, tx: &mut Tx| s.insert_search(tx))
             } else {
                 text("Press c to start a new chat").font(ty::PREVIEW).color(p.faint)
             })
-    } else if visible.is_empty() && !s.archived_view && !s.chats.iter().any(|c| c.archived) {
-        col().w_full().grow(1.0).center().padding(24.0)
-            .child(text("No matching chats").font(ty::PREVIEW).color(p.faint))
+    } else if visible.is_empty() && !s.extras().is_empty() {
+        col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(crate::find::rows(s, 0, p))
+    } else if visible.is_empty() && !s.archived_view {
+        let note = if crate::format::typed_number(&s.search.text).is_some() {
+            ""
+        } else if !s.search.text.trim().is_empty() {
+            "No matching chats"
+        } else {
+            match s.filter {
+                crate::local::Filter::Unread => "Nothing unread",
+                crate::local::Filter::Reply => "Nobody waits for a reply",
+                _ => "No chats here",
+            }
+        };
+        col().w_full().grow(1.0).center().padding(24.0).child(text(note).font(ty::PREVIEW).color(p.faint))
     } else {
         // Only the rows in view are built: a long chat list costs the same as a short one.
         let selected_key = if list_active {
@@ -244,7 +307,6 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
             .w_full()
             .px(8.0)
             .pb(8.0)
-            .growth(rune::GrowthSpec::default())
             .virtual_rows(
                 visible.len(),
                 ROW_H,
@@ -257,23 +319,29 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     let draft = s.drafts.get(&c.jid).and_then(|d| d.preview());
                     // The keyboard cursor shows its row, as the selected message does in a chat.
                     let hidden = !cursor && !s.revealed(&format!("chat/{}", c.jid));
-                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), &pal)
+                    chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), s.asking_chat(&c.jid), marks(s, c, now), &pal)
                 },
             )
             .virtual_row_heights(|_: &State, _| ROW_H)
             .virtual_row_heights_version(0u8)
-            .virtual_rows_version((s.chats_rev, s.search.text.as_str(), s.archived_view))
+            .virtual_rows_version((s.chats_rev, s.search.text.as_str(), s.archived_view, crate::ask::code(s.ask.as_ref()), s.filter, s.local_rev))
             .reveal_selected(true)
             .virtual_selected_row(selected_key.as_deref());
-        col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
-            .child(col().w_full().px(8.0).child(archive_row(s, p)).child(scheduled_row(s, p)))
-            .child(list)
+        // What a search adds comes after the chats. Rows that grow in must be the last thing in
+        // their scroll view, so the list only does that when nothing follows it.
+        let extras = !s.extras().is_empty();
+        let list = if extras { list } else { list.growth(rune::GrowthSpec::default()) };
+        let after = crate::find::rows(s, visible.len(), p);
+        let scroll = col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_edge_fade(12.0)
+            .child(col().w_full().px(8.0).child(archive_row(s, p)).child(scheduled_row(s, p)).child(crate::shelf::saved_row(s, p)))
+            .child(list);
+        if extras { scroll.child(after) } else { scroll }
     };
 
     let simple = s.style.is_simple();
     let help = row().key("help").role("button").label("Help").gap(6.0).center_y().px(6.0).h(28.0).radius(8.0)
         .hover_fill(p.hover)
-        .on_press(|s: &mut State, tx: &mut Tx| s.show_dialog(Dialog::Help, tx));
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_help(tx));
     let footer = row()
         .w_full()
         .h(48.0)
@@ -281,16 +349,22 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .gap(10.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line);
+    let picked = if s.marks.is_empty() { el() } else { text(format!("{} selected", s.marks.len())).font(ty::SMALL).color(p.accent).nowrap() };
+    let quiet = if s.local.quiet_at(crate::organize::hour()) { el().help("Quiet hours").child(icons::moon(p.muted)) } else { el() };
     let footer = if simple {
         footer
             .child(help.child(icons::help(p.muted)).child(text("Help").font(ty::SMALL).color(p.muted)))
+            .child(picked)
             .child(spacer())
+            .child(quiet)
             .child(themes_button(s, p))
             .child(sensor_button(s, p))
     } else {
         footer
             .child(mode_pill(s, p))
+            .child(picked)
             .child(spacer())
+            .child(quiet)
             .child(themes_button(s, p))
             .child(sensor_button(s, p))
             .child(help.child(text("help").font(ty::SMALL).color(p.faint)).child(kbd("?", p)))
@@ -304,8 +378,11 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .fill(p.sidebar)
         .child(header)
         .child(search)
+        .child(filters(s, p))
+        .child(new_number(s, p))
         .child(picking(s, p))
         .child(body)
+        .child(which_key(s, p))
         .child(footer)
 }
 
@@ -432,6 +509,44 @@ fn head_button(key: &'static str, label: &str, icon: El, video: bool, p: &Pal) -
         .on_press(move |s: &mut State, tx: &mut Tx| s.call(video, tx))
 }
 
+/// What Keely's own organising says about a chat, shown at the end of its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Marks {
+    pub muted: bool,
+    /// It waits for the user's answer.
+    pub waiting: bool,
+    /// It's put aside until a reminder.
+    pub later: bool,
+    /// Someone called for the user by name in it.
+    pub mention: bool,
+}
+
+fn marks(s: &State, c: &Chat, now: i64) -> Marks {
+    Marks { muted: s.local.muted(&c.jid), waiting: s.local.waiting(c, now), later: s.local.snoozed_until(&c.jid, now).is_some(), mention: s.local.mentioned.contains(&c.jid) }
+}
+
+/// The list's filters under the search, on one line, each with how many chats it shows.
+fn filters(s: &State, p: &Pal) -> El {
+    if s.themes.open || s.shelf.is_some() || s.sched_view || s.archived_view || !s.search.text.is_empty() || s.chats.is_empty() {
+        return el();
+    }
+    let now = crate::organize::now();
+    let mut chips = row().key("filters").role("tablist").label("Filter chats").w_full().px(12.0).pb(10.0).gap(6.0).center_y();
+    for f in crate::local::Filter::ALL {
+        let on = s.filter == f;
+        let n = if f == crate::local::Filter::All { 0 } else { s.local.count(f, &s.chats, now) };
+        let fg = if on { p.accent } else { p.muted };
+        let mut chip = row().key(format!("filter/{}", f.label())).role("tab").label(f.label()).h(26.0).px(10.0).gap(5.0).center_y().radius(13.0)
+            .fill(if on { p.selected } else { p.field })
+            .child(text(f.label()).font(ty::SMALL).color(fg).nowrap());
+        if n > 0 {
+            chip = chip.child(text(if n > 99 { "99+".into() } else { n.to_string() }).font(ty::BADGE).color(fg.alpha(0.8)).nowrap());
+        }
+        chips = chips.child(if on { chip } else { chip.hover_fill(p.hover) }.on_press(move |s: &mut State| s.set_filter(f)));
+    }
+    chips
+}
+
 pub fn is_group(jid: &str) -> bool {
     jid.ends_with("@g.us")
 }
@@ -448,16 +563,16 @@ fn sched_mark(s: &State, jid: &str) -> Option<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, simple: bool, p: &Pal) -> El {
+fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&str>, draft: Option<&str>, pic: Option<&rune::Image>, sched: Option<bool>, hidden: bool, sensor: bool, simple: bool, asking: Option<&crate::ask::Ask>, marks: Marks, p: &Pal) -> El {
     let pic_ready = pic.is_some_and(rune::Image::is_ready);
     let jid = c.jid.clone();
     memo(
         format!("chat/{}", c.jid),
-        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.key, hidden, sensor, sched, simple)),
+        ((&c.jid, &c.name, c.last_ts, &c.last_text, &c.last_kind, c.last_from_me, c.last_status, c.unread), (c.pinned, c.marked_unread, &c.last_sender, &c.avatar, pic_ready), (selected, cursor, typing, draft, pos, p.key, hidden, sensor, sched, simple, crate::ask::code(asking), marks)),
         || {
             let unread = c.unread > 0 || c.marked_unread;
             let name = format::name(&c.name, sensor);
-            let stamp = text(fmt::stamp(c.last_ts)).font(ty::META).color(if unread { p.accent } else { p.faint });
+            let stamp = text(fmt::stamp(c.last_ts)).font(ty::META).color(if unread && !marks.muted { p.accent } else { p.faint });
             // The menu button takes the time's place under the pointer.
             let stamp = if simple { stamp.group_opacity(1.0, 0.0) } else { stamp };
             let line2 = match (typing, draft) {
@@ -469,22 +584,42 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
             };
             let line2 = if hidden { line2.blur(5.0) } else { line2 };
             let mut bottom = row().w_full().gap(6.0).center_y().child(line2);
-            if let Some(alert) = sched {
+            // The question about this chat takes the place of its preview.
+            if let Some(a) = asking {
+                bottom = row().w_full().child(crate::ask::buttons(a, !simple, p));
+            } else if let Some(alert) = sched {
                 bottom = bottom.child(icons::clock(if alert { p.danger } else { p.faint }).size(15.0, 15.0));
             }
-            if c.pinned {
-                bottom = bottom.child(icons::pin(p.faint));
+            if asking.is_none() {
+                if marks.later {
+                    bottom = bottom.child(text("Later").font(ty::META).color(p.faint).nowrap());
+                } else if marks.waiting && !unread {
+                    bottom = bottom.child(text("Reply").font(ty::BADGE).color(p.accent).px(6.0).py(1.0).radius(8.0).border(1.0, p.accent.alpha(0.45)).nowrap());
+                }
+                if marks.mention {
+                    bottom = bottom.child(el().size(20.0, 20.0).radius(10.0).center().fill(p.accent).child(text("@").font(ty::BADGE).color(p.on_accent)));
+                }
+                if marks.muted {
+                    bottom = bottom.child(icons::muted(p.faint));
+                }
+                if c.pinned {
+                    bottom = bottom.child(icons::pin(p.faint));
+                }
             }
-            if c.marked_unread && c.unread == 0 {
+            if asking.is_some() {
+            } else if c.marked_unread && c.unread == 0 {
                 bottom = bottom.child(el().size(18.0, 18.0).radius(9.0).fill(p.accent));
             } else if unread {
+                let (fill, fg) = if marks.muted { (p.text.alpha(0.14), p.muted) } else { (p.accent, p.on_accent) };
                 bottom = bottom.child(
-                    el().min_w(20.0).h(20.0).px(6.0).radius(10.0).fill(p.accent).center().child(
-                        text(if c.unread > 99 { "99+".into() } else { c.unread.to_string() }).font(ty::BADGE).color(p.on_accent),
+                    el().min_w(20.0).h(20.0).px(6.0).radius(10.0).fill(fill).center().child(
+                        text(if c.unread > 99 { "99+".into() } else { c.unread.to_string() }).font(ty::BADGE).color(fg),
                     ),
                 );
             }
-            let fill = if selected { p.selected } else if cursor { p.hover } else { Color::TRANSPARENT };
+            // The open chat is marked quietly, with a bar: the accent is kept for what needs attention.
+            let open_fill = p.text.alpha(0.07);
+            let fill = if selected { open_fill } else if cursor { p.hover } else { Color::TRANSPARENT };
             // Sensor mode: names and initials stay hidden except on the open, cursor or hovered row.
             let mask = |e: El| if hidden && !selected { e.blur(5.0) } else { e };
             let mut r = row()
@@ -499,8 +634,8 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
                 .center_y()
                 .radius(12.0)
                 .fill(fill)
-                .hover_fill(if selected { p.selected } else { p.hover })
-                .child(mask(avatar_pic(pic, &c.jid, &name, 46.0, p.dark)))
+                .hover_fill(if selected { open_fill } else { p.hover })
+                .child(mask(avatar_pic(pic, &c.jid, &name, 44.0, p.dark)))
                 .child(
                     col().grow(1.0).shrink().gap(4.0)
                         .child(
@@ -523,10 +658,15 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
                     s.cursor = pos;
                     s.open_chat(jid.clone(), name, true, tx);
                 });
-            if cursor {
-                r = r.border(1.5, p.accent.alpha(0.7));
+            if selected {
+                r = r.child(el().pin(Some(0.0), Some(18.0), None, Some(18.0)).w(3.0).radius(1.5).fill(p.accent));
             }
-            if simple {
+            if asking.is_some() {
+                r = r.border(1.5, p.danger.alpha(0.6));
+            } else if cursor {
+                r = r.border(1.5, p.accent.alpha(0.55));
+            }
+            if simple && asking.is_none() {
                 let jid = c.jid.clone();
                 r = r.hover_group().child(el().pin(None, Some(9.0), Some(8.0), None).child(menu_button(format!("chat-menu/{jid}"), "Chat menu", Color::TRANSPARENT, p, move |s, at, tx| {
                     crate::menus::chat(s, jid.clone(), pos, at, tx);
@@ -546,7 +686,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let sub = if let Some((who, _)) = s.typing.get(&open.jid) {
         text(typing_label(who, s.sensor)).font(ty::SMALL).color(p.accent)
     } else if is_group(&open.jid) {
-        el()
+        text(members_line(s.members.get(&open.jid).map_or(&[][..], Vec::as_slice), s.sensor)).font(ty::SMALL).color(p.faint).truncate()
     } else {
         text(phone.unwrap_or_default()).font(ty::SMALL).color(p.faint)
     };
@@ -563,6 +703,18 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .window_drag()
         .child(avatar_pic(chat_pic(s, &open.jid).filter(|_| s.chat_focused(&open.jid)), &open.jid, &name, 38.0, p.dark))
         .child(col().grow(1.0).shrink().gap(2.0).child(text(name).font(ty::NAME).color(p.text).truncate()).child(sub));
+    // Only looked at: the chat stays unread until this is pressed or the user types.
+    let header = if s.peeking {
+        header.child(
+            row().key("peeking").role("button").label("Mark as read").help(s.style.tip("Mark as read", "L")).h(28.0).px(10.0).gap(6.0).center_y().radius(14.0)
+                .fill(p.field).hover_fill(p.hover).no_window_drag()
+                .child(icons::eye(p.accent, false).size(15.0, 15.0))
+                .child(text("Peeking").font(ty::SMALL).color(p.accent).nowrap())
+                .on_press(|s: &mut State, tx: &mut Tx| s.read_peeked(tx)),
+        )
+    } else {
+        header
+    };
     // Calls run in the official WhatsApp app, which opens a chat by phone number only.
     #[cfg(target_os = "macos")]
     let header = if open.jid.ends_with("@s.whatsapp.net") {
@@ -592,7 +744,12 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .on_visible_rows(|s: &mut State, range| {
             s.msg_range = range;
             s.sync_images();
-            false
+            // At the top of what's loaded: the page before it comes.
+            if s.msg_range.start == 0 {
+                s.load_older();
+            }
+            // Back at the newest message: nothing waits below any more.
+            !s.detached && s.msg_range.end >= s.messages.len() && std::mem::take(&mut s.below) > 0
         });
     if browsing {
         let key = s.msel.and_then(|i| s.messages.get(i)).map(|m| format!("row/{}", m.id));
@@ -614,6 +771,24 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .scroll_edge_fade(16.0)
         .fill(p.panel)
         .child(thread);
+    // Messages that arrived while reading further up: a way back down.
+    let below = match (s.detached, s.below) {
+        (true, 0) => "↓ Latest messages".to_owned(),
+        (_, n) => format!("↓ {}", fmt::count(n as usize, "new message", "new messages")),
+    };
+    let messages = if s.below == 0 && !s.detached {
+        el().w_full().grow(1.0).min_h(0.0).child(messages.h_full())
+    } else {
+        el().w_full().grow(1.0).min_h(0.0).child(messages.h_full()).child(
+            el().pin(None, None, Some(20.0), Some(14.0)).child(
+                row().key("below").role("button").label("New messages").h(32.0).px(12.0).gap(8.0).center_y().radius(16.0)
+                    .fill(p.accent).shadow(4.0, 14.0, p.shadow)
+                    .child(text(below).font(ty::SMALL).color(p.on_accent))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.go_latest(tx))
+                    .transition(Transition::offset(0.0, 8.0)),
+            ),
+        )
+    };
 
     let empty = s.draft.text.trim().is_empty() && s.attachments.is_empty() && s.forward.is_none();
     let typing_mode = s.mode == Mode::Insert && s.pane == Pane::Chat;
@@ -632,6 +807,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .on_submit(|s: &mut State, tx: &mut Tx| if s.scheduling { s.schedule_draft(tx) } else { s.send_draft(tx) })
         .on_input_change(|s: &mut State, _: &mut Tx| {
             s.mention_off = false;
+            s.snippet_off = false;
             s.mention_cursor = s.mention_cursor.min(s.mention_matches().len().saturating_sub(1));
         })
         .on_focus_change(|s: &mut State, on, _: &mut Tx| s.field_focus(Pane::Chat, on));
@@ -639,11 +815,11 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
     let send = row()
         .key("send")
         .role("button")
-        .label(if s.sched_edit.is_some() { "Save" } else if s.scheduling { "Schedule" } else { "Kirim" })
+        .label(if s.sched_edit.is_some() { "Save" } else if s.scheduling { "Schedule" } else { "Send" })
         .disabled(empty)
         .h(COMPOSER_H)
         .min_w(COMPOSER_H)
-        .radius(COMPOSER_H / 2.0)
+        .radius(14.0)
         .center()
         .gap(8.0)
         .fill(if empty { p.field } else { p.accent })
@@ -686,42 +862,40 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                 )
                 // A scheduled message keeps what it forwards.
                 .child(if s.forward.is_some() && s.sched_edit.is_some() { el() } else {
-                    row().key("cancel-extra").role("button").label("Batal").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y().hover_fill(p.hover)
+                    row().key("cancel-extra").role("button").label("Cancel").h(30.0).px(8.0).gap(6.0).radius(15.0).center_y().hover_fill(p.hover)
                         .child(text("✕").font(ty::NAME).color(p.muted))
                         .on_press(|s: &mut State| {
-                            s.cancel_compose();
+                            s.discard_compose();
                         })
                 }),
         );
     }
+    // One field holds the message and what goes with it; only sending stands apart.
+    let inner = |key: &'static str, label: &'static str, keys: &str, icon: El| {
+        row().key(key).role("button").label(label).help(s.style.tip(label, keys)).size(34.0, 34.0).radius(10.0).center()
+            .hover_fill(p.hover)
+            .child(icon)
+    };
     let composer = row()
         .key("composer-bar")
         .w_full()
         .px(16.0)
-        .py(12.0)
-        .gap(10.0)
+        .py(10.0)
+        .gap(8.0)
         .items_end()
         .fill(p.header)
         .child(
-            row().key("attach").role("button").label("Attach files").help(s.style.tip("Attach files", "Space f")).size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
-                .hover_fill(p.hover)
-                .child(icons::clip(p.muted))
-                .on_press(|s: &mut State, tx: &mut Tx| s.pick_files(tx)),
-        )
-        .child(
-            row().grow(1.0).shrink().min_h(COMPOSER_H).px(20.0).py(15.0).center_y().radius(COMPOSER_H / 2.0).fill(p.field)
+            row().grow(1.0).shrink().min_h(COMPOSER_H).pl(5.0).pr(5.0).py(4.0).gap(4.0).items_end().radius(14.0).fill(p.field)
                 .border(1.0, if typing_mode { p.accent.alpha(0.5) } else { Color::TRANSPARENT })
-                .child(field),
+                .child(inner("attach", "Attach files", "Space f", icons::clip(p.muted)).on_press(|s: &mut State, tx: &mut Tx| s.pick_files(tx)))
+                .child(el().grow(1.0).shrink().py(7.0).px(4.0).child(field))
+                // While the picker is open the send button says "Schedule", so the clock steps aside.
+                .child(if s.scheduling {
+                    el()
+                } else {
+                    inner("schedule", "Schedule", "Space t", icons::clock(p.muted)).on_press(|s: &mut State, tx: &mut Tx| s.toggle_schedule(tx))
+                }),
         )
-        // While the picker is open the send button says "Schedule", so the clock steps aside.
-        .child(if s.scheduling {
-            el()
-        } else {
-            row().key("schedule").role("button").label("Schedule").help(s.style.tip("Schedule", "Space t")).size(COMPOSER_H, COMPOSER_H).radius(COMPOSER_H / 2.0).center()
-                .hover_fill(p.hover)
-                .child(icons::clock(p.muted))
-                .on_press(|s: &mut State, tx: &mut Tx| s.toggle_schedule(tx))
-        })
         .child(send);
 
     col()
@@ -735,11 +909,48 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .child(messages)
         .child(el().w_full().h(1.0).fill(p.line))
         .child(tag_picker(s, p))
+        .child(snippet_picker(s, p))
         .child(crate::attach::tray(s, p))
         .child(crate::schedule::strip(s, p))
         .child(extra.unwrap_or_else(el))
         .child(crate::schedule::bar(s, p))
+        .child(held_strip(s, p))
         .child(composer)
+}
+
+/// Who is in a group, under its name: the first few names, then how many more.
+fn members_line(members: &[crate::bridge::Member], sensor: bool) -> String {
+    const SHOWN: usize = 4;
+    let first: Vec<String> = members.iter().filter(|m| !m.name.is_empty()).take(SHOWN).map(|m| {
+        let name = format::name(&m.name, sensor);
+        name.split_whitespace().next().unwrap_or(&name).to_owned()
+    }).collect();
+    match members.len().saturating_sub(first.len()) {
+        _ if first.is_empty() => String::new(),
+        0 => first.join(", "),
+        more => format!("{} +{more}", first.join(", ")),
+    }
+}
+
+/// The message just sent in this chat, for the moment it can still be taken back.
+fn held_strip(s: &State, p: &Pal) -> El {
+    let Some((h, _)) = s.held.as_ref().filter(|(h, _)| s.is_open(&h.jid)) else { return el() };
+    let line = text(h.text.replace('\n', " ")).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
+    let mut undo = row().key("undo-send").role("button").label("Undo send").h(26.0).pl(10.0).pr(6.0).gap(6.0).center_y().radius(8.0).fill(p.text.alpha(0.1)).hover_fill(p.text.alpha(0.16))
+        .child(text("Undo").font(ty::SMALL).color(p.text).nowrap())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.undo_send(tx);
+        });
+    if !s.style.is_simple() {
+        undo = undo.child(kbd_on("u", p.text));
+    }
+    row().key("held").w_full().px(16.0).pt(10.0).fill(p.header).child(
+        row().w_full().px(12.0).py(6.0).gap(10.0).center_y().radius(10.0).fill(p.field)
+            .child(icons::send(p.faint).size(14.0, 14.0))
+            .child(text("Sending").font(ty::SMALL).color(p.accent).nowrap())
+            .child(if s.sensor { line.blur(5.0) } else { line })
+            .child(undo),
+    )
 }
 
 /// The "@" picker above the composer in a group: who matches what's typed after "@".
@@ -761,6 +972,31 @@ fn tag_picker(s: &State, p: &Pal) -> El {
                 .on_press(move |s: &mut State| {
                     s.mention_cursor = i;
                     s.pick_mention();
+                }),
+        );
+    }
+    list
+}
+
+/// Saved replies above the composer, while it holds "/" and the start of their word.
+fn snippet_picker(s: &State, p: &Pal) -> El {
+    let matches = s.snippet_matches();
+    if matches.is_empty() {
+        return el();
+    }
+    let mut list = col().key("snippet-picker").role("listbox").label("Saved replies").w_full().px(16.0).pt(8.0).gap(1.0).fill(p.header);
+    for (i, (word, body)) in matches.iter().enumerate() {
+        let on = i == s.mention_cursor.min(matches.len() - 1);
+        let body = text(body.replace('\n', " ")).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
+        list = list.child(
+            row().key(format!("snippet/{word}")).role("option").w_full().h(36.0).px(10.0).gap(10.0).center_y().radius(8.0)
+                .fill(if on { p.text.alpha(0.07) } else { Color::TRANSPARENT })
+                .hover_fill(p.hover)
+                .child(text(format!("/{word}")).font(ty::SMALL).color(p.accent).nowrap())
+                .child(if s.sensor { body.blur(5.0) } else { body })
+                .on_press(move |s: &mut State| {
+                    s.mention_cursor = i;
+                    s.pick_snippet();
                 }),
         );
     }
@@ -831,11 +1067,12 @@ fn estimate(m: &Msg) -> f32 {
     let lines = m.text.lines().map(|l| 1 + l.chars().count() / 70).sum::<usize>().max(1) as f32;
     let media = match m.kind.as_str() {
         "image" | "sticker" | "video" => 260.0,
-        "document" => 60.0,
+        "document" | "audio" => 60.0,
         _ => 0.0,
     };
     let quote = if m.quote_id.is_empty() { 0.0 } else { 46.0 };
-    18.0 + media + quote + lines * 20.0
+    let reactions = if m.reactions.is_empty() { 0.0 } else { 27.0 };
+    18.0 + media + quote + reactions + lines * 20.0
 }
 
 /// Message `i` of the open chat, with a day separator above it when the day changes.
@@ -855,12 +1092,35 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
             ),
         );
     }
-    let joined = prev.is_some_and(|q| q.from_me == m.from_me && q.sender == m.sender && q.kind != "revoked" && m.ts - q.ts < 300 && fmt::day(q.ts) == day);
+    if let Some((_, n)) = s.unread_mark.as_ref().filter(|(id, _)| *id == m.id) {
+        row_el = row_el.child(
+            row().key("unread-mark").w_full().gap(10.0).center_y().pt(12.0).pb(4.0)
+                .child(el().grow(1.0).h(1.0).fill(p.accent.alpha(0.3)))
+                .child(text(format!("{n} unread")).font(ty::META).color(p.accent))
+                .child(el().grow(1.0).h(1.0).fill(p.accent.alpha(0.3))),
+        );
+    }
+    let runs = |a: &Msg, b: &Msg| a.from_me == b.from_me && a.sender == b.sender && a.kind != "revoked" && b.ts - a.ts < 300 && fmt::day(a.ts) == fmt::day(b.ts);
+    let joined = prev.is_some_and(|q| runs(q, m));
+    // In a group, the last message of someone's run carries their picture; the others keep its room.
+    let group = s.open.as_ref().is_some_and(|o| is_group(&o.jid));
+    let sender_pic = (group && !m.from_me && !m.sender.is_empty()).then(|| !s.messages.get(i + 1).is_some_and(|n| runs(m, n)));
     let selected = s.mode == Mode::Normal && s.pane == Pane::Chat && s.msel == Some(i);
     let photo = m.image_path().and_then(|path| s.imgs.get(path)).map(|img| (img, img.is_ready()));
     // The selected message shows, so the keyboard can read through a blurred chat.
     let hidden = !selected && !s.revealed(&format!("msg/{}", m.id));
-    row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), p))
+    let asking = s.asking_msg(&m.id);
+    let voice = if m.is_audio() { (s.voice_progress(&m.id), s.downloading.contains(&m.id)) } else { (None, false) };
+    // Saved to come back to, and picked to act on with others.
+    let kept = (s.open.as_ref().is_some_and(|o| s.local.is_saved(&o.jid, &m.id)), s.marks.contains(&m.id));
+    row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, p));
+    // The question about this message sits right under it, on its side.
+    if let Some(a) = asking {
+        let answers = crate::ask::buttons(a, !s.style.is_simple(), p);
+        let line = row().w_full().pt(6.0).pl(if sender_pic.is_some() { SENDER_W } else { 0.0 }).child(answers);
+        row_el = row_el.child(if m.from_me { line.justify_end() } else { line });
+    }
+    row_el
 }
 
 /// The quoted message at the top of a reply, with a bar in the sender's colour. Pressing it
@@ -897,11 +1157,12 @@ pub fn peek(s: &mut State, key: &str, on: bool) {
     }
 }
 
-fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, p: &Pal) -> El {
+#[allow(clippy::too_many_arguments)]
+fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), p: &Pal) -> El {
     let ready = photo.is_some_and(|(_, r)| r);
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple)),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, asking, voice, kept))),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
             let r = 10.0;
@@ -950,7 +1211,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                     if !sticker && m.file.is_empty() {
                         pic = pic.child(
                             el().pin(Some(8.0), Some(8.0), None, None).child(
-                                text("Mengunduh…").font(ty::META).color(Color::WHITE).px(8.0).py(3.0).radius(8.0).fill(Color::srgba(0x0000008c)),
+                                text("Downloading…").font(ty::META).color(Color::WHITE).px(8.0).py(3.0).radius(8.0).fill(Color::srgba(0x0000008c)),
                             ),
                         );
                     }
@@ -1015,6 +1276,9 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                         b = b.child(el().w(300.0).max_w_full().px(6.0).pt(5.0).pb(3.0).child(body_text(&caption, mw, p).w_full()));
                     }
                 }
+                "audio" => {
+                    b = b.fill(fill).padding(3.0).child(crate::voice::card(m, idx, voice.0, voice.1, p)).child(el().h(6.0));
+                }
                 "call" => {
                     let missed = !m.from_me && m.caption.is_empty();
                     let ink = if missed { p.danger } else { p.bubble_text.alpha(0.7) };
@@ -1036,7 +1300,10 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 }
                 _ => {
                     let (_, mw) = meta(m, meta_color, p);
-                    b = b.fill(fill).pl(10.0).pr(9.0).pt(6.0).pb(7.0).child(body_text(m, mw, p));
+                    let body = body_text(m, mw, p);
+                    // Text takes a press for itself, to select it: it picks the message too.
+                    let body = if simple { body } else { body.on_pressing_change(move |s: &mut State, on, _: &mut Tx| if on { s.msel = Some(idx) }) };
+                    b = b.fill(fill).pl(10.0).pr(9.0).pt(6.0).pb(7.0).child(body);
                 }
             }
             if pinned_meta {
@@ -1046,10 +1313,19 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
             if m.kind != "sticker" {
                 b = b.shadow(1.0, 1.5, p.shadow.alpha(0.18));
             }
-            if selected {
+            let (saved, marked) = kept;
+            if asking {
+                b = b.border(2.0, p.danger);
+            } else if marked {
+                b = b.border(2.0, p.tick_read);
+            } else if selected {
                 b = b.border(2.0, p.accent);
             }
             b = b.on_secondary_press(move |s: &mut State, press, tx: &mut Tx| crate::menus::message(s, idx, press, tx));
+            // A click picks the message the keys act on.
+            if !simple {
+                b = b.on_press(move |s: &mut State| s.msel = Some(idx));
+            }
             // A call has no actions.
             if simple && m.kind != "call" {
                 b = b.hover_group().child(el().pin(None, Some(3.0), Some(3.0), None).child(menu_button(format!("msg-menu/{}", m.id), "Message menu", fill, p, move |s, at, tx| {
@@ -1060,8 +1336,46 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
             let b = b.on_hover_change(move |s: &mut State, on, _: &mut Tx| peek(s, &key, on));
             let b = if hidden { b.blur(7.0) } else { b };
             let b = b.transition(Transition::offset(0.0, 8.0)).transition_motion(rune::tok::motion::SNAPPY, rune::tok::motion::SNAPPY);
-            let line = row().w_full().pt(if joined { 2.0 } else { 8.0 }).child(b);
-            if m.from_me { line.justify_end() } else { line }
+            // The emoji people gave sit under the bubble, on its side. Yours are marked, and a
+            // press gives or takes back the same one.
+            let b = if m.reactions.is_empty() {
+                b
+            } else {
+                let mut chips = row().gap(4.0).pt(3.0).wrap();
+                for r in &m.reactions {
+                    let emoji = r.emoji.clone();
+                    let label = if r.n > 1 { format!("{} {}", r.emoji, r.n) } else { r.emoji.clone() };
+                    chips = chips.child(
+                        row().key(format!("react/{}/{}", m.id, r.emoji)).role("button").label(format!("Reaction {}", r.emoji)).h(24.0).px(7.0).center_y().radius(12.0)
+                            .fill(if r.mine { p.selected } else { p.chip })
+                            .border(1.0, if r.mine { p.accent.alpha(0.6) } else { p.line })
+                            .child(text(label).font(ty::SMALL).color(p.text).nowrap())
+                            .on_press(move |s: &mut State, tx: &mut Tx| s.react(idx, &emoji, tx)),
+                    );
+                }
+                let chips = if hidden { chips.blur(5.0) } else { chips };
+                let side = col().max_w_frac(0.7).child(b.max_w_frac(1.0)).child(if m.from_me { row().w_full().justify_end().child(chips) } else { chips });
+                if m.from_me { side.items_end() } else { side }
+            };
+            let line = row().w_full().pt(if joined { 2.0 } else { 8.0 }).gap(8.0).items_end();
+            let line = match sender_pic {
+                Some(true) => {
+                    let pic = avatar_el(&m.sender, &format::name(&m.sender_name, sensor), SENDER_W - 8.0, p.dark);
+                    line.child(if hidden { pic.blur(5.0) } else { pic })
+                }
+                Some(false) => line.child(el().w(SENDER_W - 8.0)),
+                None => line,
+            };
+            // Beside the bubble: a tick while it's picked, a bookmark while it's saved.
+            let mut side = col().gap(4.0).pb(4.0);
+            if marked {
+                side = side.child(el().size(18.0, 18.0).radius(9.0).center().fill(p.tick_read).child(text("✓").font(ty::BADGE).color(Color::WHITE)));
+            }
+            if saved {
+                side = side.child(icons::bookmark(p.accent).size(15.0, 15.0));
+            }
+            let side = if marked || saved { side } else { el() };
+            if m.from_me { line.justify_end().child(side).child(b) } else { line.child(b).child(side) }
         },
     )
 }
@@ -1105,9 +1419,9 @@ fn viewer(s: &State, p: &Pal, leading: f32, trailing: f32) -> El {
                         .on_press(|s: &mut State| s.step_photo(1)),
                 )
                 .child(
-                    row().key("viewer-close").role("button").label("Tutup").h(30.0).px(10.0).gap(8.0).radius(15.0).center_y()
+                    row().key("viewer-close").role("button").label("Close").h(30.0).px(10.0).gap(8.0).radius(15.0).center_y()
                         .fill(Color::srgba(0xffffff14)).hover_fill(Color::srgba(0xffffff26)).no_window_drag()
-                        .child(text("Tutup").font(ty::SMALL).color(Color::WHITE)).child(hint("q"))
+                        .child(text("Close").font(ty::SMALL).color(Color::WHITE)).child(hint("q"))
                         .on_press(|s: &mut State| s.viewer = None),
                 ),
         )
@@ -1146,7 +1460,6 @@ fn toast(msg: &str, p: &Pal) -> El {
 pub enum Btn {
     Primary,
     Secondary,
-    Danger,
 }
 
 /// A key hint drawn inside a button, in the button's own text colour.
@@ -1159,7 +1472,6 @@ pub fn button(key: &str, label: &str, hint: Option<&str>, kind: Btn, p: &Pal) ->
     let (fill, fg) = match kind {
         Btn::Primary => (p.accent, p.on_accent),
         Btn::Secondary => (p.field, p.text),
-        Btn::Danger => (p.danger, Color::WHITE),
     };
     let mut b = row().key(key.to_owned())
         .role("button")

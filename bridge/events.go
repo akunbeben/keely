@@ -35,8 +35,12 @@ type command struct {
 
 func (b *Bridge) handle(c command) {
 	switch c.C {
+	case "peek":
+		// The chat shows, and stays unread here and on WhatsApp.
+		b.setOpen(c.JID, true)
+		b.fetchMissing(b.sendHistory(c.JID))
 	case "open":
-		b.setOpen(c.JID)
+		b.setOpen(c.JID, false)
 		if c.JID == "" {
 			return // the chat was closed
 		}
@@ -71,6 +75,8 @@ func (b *Bridge) handle(c command) {
 		go b.members(c.JID)
 	case "edit":
 		go b.edit(c)
+	case "react":
+		go b.react(c)
 	case "delete":
 		go b.deleteMsg(c)
 	case "forward":
@@ -87,6 +93,16 @@ func (b *Bridge) handle(c command) {
 		go b.scheduleCmd(c)
 	case "theme_search", "theme_install", "theme_import":
 		go b.themeCmd(c)
+	case "older":
+		go b.sendOlder(c.JID, c.ID)
+	case "around":
+		go b.sendAround(c.JID, c.ID)
+	case "search":
+		go b.search(c.Text, c.JID)
+	case "contacts":
+		go b.sendContacts()
+	case "gallery":
+		go b.sendGallery(c.JID, c.Text)
 	case "start":
 		go b.startChat(c.Phone)
 	case "relink":
@@ -408,6 +424,10 @@ func (b *Bridge) onEvent(evt any) {
 
 // onMessage stores what a message event means and shows it. It reports whether a chat changed.
 func (b *Bridge) onMessage(e *events.Message, history bool) bool {
+	if rm := e.Message.GetReactionMessage(); rm != nil {
+		b.onReaction(e, rm, history)
+		return false
+	}
 	in := incoming(e, history)
 	r := core.Receive(in, b.facts(in.Refs()...), b.active())
 	switch r.Do {
@@ -438,7 +458,8 @@ func (b *Bridge) onMessage(e *events.Message, history bool) bool {
 			b.fetch(r.Chat, r.Msg.ID)
 		}
 		// "new" marks a message that just arrived from someone else: the UI may notify.
-		b.emit(map[string]any{"t": "msg", "jid": r.Chat, "msg": &r.Msg, "new": !r.Msg.FromMe})
+		// "mention": it calls for the user by name, which rings even in a muted chat.
+		b.emit(map[string]any{"t": "msg", "jid": r.Chat, "msg": &r.Msg, "new": !r.Msg.FromMe, "mention": core.MentionsMe(r.Msg, r.Chat, b.account())})
 		b.markDirty()
 		if cli := b.client(); r.Read && cli != nil {
 			go cli.MarkRead(b.ctx, []types.MessageID{r.Msg.ID}, time.Now(), e.Info.Chat, e.Info.Sender)
@@ -475,6 +496,7 @@ func (b *Bridge) onHistory(e *events.HistorySync) {
 			}
 			chat = c
 			b.onMessage(evt, true)
+			b.historyReactions(c, evt.Info.ID, hm.GetMessage().GetReactions())
 			got = append(got, core.Incoming{ID: evt.Info.ID, FromMe: evt.Info.IsFromMe, TS: evt.Info.Timestamp.Unix()})
 		}
 		if chat == "" {

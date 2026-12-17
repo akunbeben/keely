@@ -19,18 +19,20 @@ pub struct Overview<'a> {
     unread: Vec<&'a Chat>,
     /// Chats someone wrote last in and waits for an answer, newest first.
     waiting: Vec<&'a Chat>,
+    /// Chats where the user asked something a day ago or more and has had no answer.
+    unanswered: Vec<&'a Chat>,
     sched: &'a [Scheduled],
 }
 
 impl Overview<'_> {
     /// The chat each row opens, top to bottom.
     fn targets(&self) -> impl Iterator<Item = &str> {
-        let chats = self.unread.iter().take(UNREAD_ROWS).chain(self.waiting.iter().take(WAITING_ROWS)).map(|c| c.jid.as_str());
+        let chats = self.unread.iter().take(UNREAD_ROWS).chain(self.waiting.iter().take(WAITING_ROWS)).chain(self.unanswered.iter().take(WAITING_ROWS)).map(|c| c.jid.as_str());
         chats.chain(self.sched.iter().take(SCHED_ROWS).map(|m| m.jid.as_str()))
     }
 
     fn len(&self) -> usize {
-        self.unread.len().min(UNREAD_ROWS) + self.waiting.len().min(WAITING_ROWS) + self.sched.len().min(SCHED_ROWS)
+        self.unread.len().min(UNREAD_ROWS) + self.waiting.len().min(WAITING_ROWS) + self.unanswered.len().min(WAITING_ROWS) + self.sched.len().min(SCHED_ROWS)
     }
 }
 
@@ -39,8 +41,10 @@ impl State {
         let mut chats: Vec<&Chat> = self.chats.iter().filter(|c| !c.archived).collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
         let (unread, rest): (Vec<&Chat>, Vec<&Chat>) = chats.into_iter().partition(|c| c.unread > 0 || c.marked_unread);
-        let waiting = rest.into_iter().filter(|c| c.needs_reply).collect();
-        Overview { unread, waiting, sched: &self.scheduled }
+        let now = crate::organize::now();
+        let unanswered = rest.iter().copied().filter(|c| self.local.unanswered(c, now)).collect();
+        let waiting = rest.into_iter().filter(|c| self.local.waiting(c, now)).collect();
+        Overview { unread, waiting, unanswered, sched: &self.scheduled }
     }
 
     /// The keys move through the overview: no chat is open and the right pane has focus.
@@ -103,7 +107,22 @@ pub fn view(s: &State, p: &Pal) -> El {
         let rows: Vec<El> = ov.waiting.iter().take(WAITING_ROWS).map(|c| {
             chat_line(s, c, preview(c, false, s.sensor, p), text(fmt::stamp(c.last_ts)).font(ty::META).color(p.faint), at_cursor(), p)
         }).collect();
-        body = body.child(section("Needs reply", ov.waiting.len().to_string(), p.muted, rows, p));
+        let mut sec = section("Needs reply", ov.waiting.len().to_string(), p.muted, rows, p);
+        // The section shows the first few; the list's filter shows them all.
+        if ov.waiting.len() > WAITING_ROWS {
+            sec = sec.child(
+                row().key("ov-all-waiting").role("button").label("Show all").h(30.0).px(10.0).center_y().radius(8.0).hover_fill(p.hover)
+                    .child(text(format!("Show all {}", ov.waiting.len())).font(ty::SMALL).color(p.accent))
+                    .on_press(|s: &mut State| s.set_filter(crate::local::Filter::Reply)),
+            );
+        }
+        body = body.child(sec);
+    }
+    if !ov.unanswered.is_empty() {
+        let rows: Vec<El> = ov.unanswered.iter().take(WAITING_ROWS).map(|c| {
+            chat_line(s, c, preview(c, false, s.sensor, p), text(fmt::stamp(c.last_ts)).font(ty::META).color(p.faint), at_cursor(), p)
+        }).collect();
+        body = body.child(section("No answer yet", ov.unanswered.len().to_string(), p.muted, rows, p));
     }
     if !ov.sched.is_empty() {
         let alert = ov.sched.iter().any(|m| m.needs_check());

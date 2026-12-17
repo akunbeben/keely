@@ -66,6 +66,14 @@ pub fn post(chat: Option<&Chat>, jid: &str, m: &Msg, sensor: bool) {
     });
 }
 
+/// Posts the reminder set for chat `jid`. A click opens the chat.
+pub fn remind(jid: &str, name: &str) {
+    let note = Notification::new(format!("remind/{jid}"), name.to_owned()).body("Reminder".to_owned()).group(jid.to_owned()).info("jid", jid.to_owned()).sound(true);
+    let _ = rune::task::spawn("keely remind", move || {
+        rune_notify::post(&note);
+    });
+}
+
 /// Clears a chat's delivered notifications once it's read here.
 pub fn clear(jid: &str) {
     let jid = jid.to_owned();

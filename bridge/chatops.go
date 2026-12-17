@@ -169,6 +169,12 @@ func (b *Bridge) edit(c command) {
 	if err != nil || m == nil || !m.FromMe {
 		return
 	}
+	// The tags go out as real mentions again: an edit replaces the whole message.
+	wire, tagged, names := core.TagWire(text, c.Mentions)
+	var ci *waE2E.ContextInfo
+	if len(tagged) > 0 {
+		ci = &waE2E.ContextInfo{MentionedJID: tagged}
+	}
 	var content *waE2E.Message
 	if m.Kind == core.KindImage {
 		kind, blob, err := b.store.Media(b.ctx, c.JID, c.ID)
@@ -176,17 +182,19 @@ func (b *Bridge) edit(c command) {
 		if err != nil || kind != core.KindImage || proto.Unmarshal(blob, &im) != nil {
 			return
 		}
-		im.Caption = &text
+		im.Caption, im.ContextInfo = &wire, ci
 		content = &waE2E.Message{ImageMessage: &im}
+	} else if ci != nil {
+		content = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &wire, ContextInfo: ci}}
 	} else {
-		content = &waE2E.Message{Conversation: &text}
+		content = &waE2E.Message{Conversation: &wire}
 	}
 	if _, err := cli.SendMessage(b.ctx, jid, cli.BuildEdit(jid, c.ID, content)); err != nil {
 		b.log.Warnf("edit: %v", err)
 		b.fail("Couldn't edit the message.")
 		return
 	}
-	if m, err := b.store.Edit(b.ctx, c.JID, c.ID, text); err == nil && m != nil {
+	if m, err := b.store.EditTagged(b.ctx, c.JID, c.ID, text, names, tagged); err == nil && m != nil {
 		b.emitMsg(c.JID, m)
 	}
 	b.markDirty()

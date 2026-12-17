@@ -85,6 +85,26 @@ pub struct Msg {
     /// Names tagged in the text, each shown there as "@Name".
     #[serde(default)]
     pub mentions: Vec<String>,
+    /// The emoji under it, the most given first.
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+}
+
+/// An emoji under a message: how many gave it, and whether the user did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub n: u32,
+    #[serde(default)]
+    pub mine: bool,
+}
+
+/// A message a search found, with the chat it's in.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Hit {
+    pub jid: String,
+    pub name: String,
+    pub msg: Msg,
 }
 
 /// A group member, for tagging.
@@ -146,6 +166,7 @@ impl Msg {
             ("image", true) => "Photo".into(),
             ("video", true) => "Video".into(),
             ("sticker", _) => "Sticker".into(),
+            ("audio", _) => "Voice message".into(),
             _ => self.text.replace('\n', " "),
         }
     }
@@ -158,6 +179,11 @@ impl Msg {
     /// A deleted message or a call: nothing to reply to, forward, edit or copy.
     pub fn is_event(&self) -> bool {
         matches!(self.kind.as_str(), "revoked" | "call")
+    }
+
+    /// A voice message or other sound, which plays in its bubble.
+    pub fn is_audio(&self) -> bool {
+        self.kind == "audio"
     }
 
     /// A video or document, which Quick Look or the system's app shows.
@@ -200,6 +226,9 @@ pub enum Event {
         /// Just arrived from someone else, so the UI may notify.
         #[serde(default)]
         new: bool,
+        /// It calls for the user by name: a tag, or in a group an answer to their message.
+        #[serde(default)]
+        mention: bool,
     },
     Typing {
         jid: String,
@@ -208,6 +237,28 @@ pub enum Event {
         name: String,
     },
     Resolved { jid: String, name: String },
+    /// The page of chat `jid` before the oldest message loaded. `more`: there is more before it.
+    Older {
+        jid: String,
+        messages: Vec<Msg>,
+        #[serde(default)]
+        more: bool,
+    },
+    /// The messages around message `id`, to show in place of what's loaded. `newer`: the chat
+    /// goes on past them.
+    Around {
+        jid: String,
+        id: String,
+        messages: Vec<Msg>,
+        #[serde(default)]
+        newer: bool,
+    },
+    /// What `Command::Search` with this text found, newest first.
+    Found { query: String, items: Vec<Hit> },
+    /// The address book, for starting a chat by name.
+    Contacts { items: Vec<Member> },
+    /// One part of a chat's gallery, newest first.
+    Gallery { jid: String, part: String, items: Vec<Msg> },
     Deleted { jid: String, id: String },
     Members { jid: String, members: Vec<Member> },
     Scheduled { items: Vec<Scheduled> },
@@ -226,12 +277,16 @@ pub enum Event {
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum Command {
     Open { jid: String },
+    /// Shows chat `jid` without reading it: its messages stay unread here and on WhatsApp.
+    Peek { jid: String },
     Focus { on: bool },
     Send { jid: String, text: String, reply: String, mentions: Vec<Member> },
     Members { jid: String },
     SendFile { jid: String, path: String, text: String, reply: String, mentions: Vec<Member> },
     Download { jid: String, id: String },
-    Edit { jid: String, id: String, text: String },
+    Edit { jid: String, id: String, text: String, mentions: Vec<Member> },
+    /// Puts emoji `text` under message `id`. The one already given takes it back.
+    React { jid: String, id: String, text: String },
     /// `on`: for everyone, else for this account only.
     Delete { jid: String, id: String, on: bool },
     /// `text` follows as a reply that quotes the forward, unless it's empty. The bridge finds its tags.
@@ -256,6 +311,15 @@ pub enum Command {
     DeleteChat { jid: String },
     ClearChat { jid: String },
     Start { phone: String },
+    /// Asks for the page before message `id`, the oldest one loaded.
+    Older { jid: String, id: String },
+    /// Asks for the messages around message `id`.
+    Around { jid: String, id: String },
+    /// Searches message text in every chat.
+    Search { text: String, jid: String },
+    Contacts,
+    /// Asks for part `text` ("media", "docs" or "links") of a chat's gallery.
+    Gallery { jid: String, text: String },
     /// Finds theme extensions on Open VSX, by words, name or link.
     ThemeSearch { text: String },
     ThemeInstall { id: String },

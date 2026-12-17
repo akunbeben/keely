@@ -88,6 +88,16 @@ var migrations = []string{
 	// What an imported archive knew about people: the phone number behind a LID, and names.
 	`CREATE TABLE IF NOT EXISTS imported_lids (lid TEXT PRIMARY KEY, phone TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS imported_names (phone TEXT PRIMARY KEY, name TEXT NOT NULL)`,
+	// The emoji people put under a message. Its columns are named apart from a message's, so a
+	// message query can read them without an alias. who is "me" for the user.
+	`CREATE TABLE IF NOT EXISTS reactions (
+		rchat TEXT NOT NULL,
+		rmsg TEXT NOT NULL,
+		who TEXT NOT NULL,
+		emoji TEXT NOT NULL,
+		rts INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (rchat, rmsg, who)
+	)`,
 }
 
 func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
@@ -104,6 +114,9 @@ func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
 		return nil, err
 	}
 	if err := st.audioKind(ctx); err != nil {
+		return nil, err
+	}
+	if err := st.audioLengths(ctx); err != nil {
 		return nil, err
 	}
 	if err := st.arrivalOrder(ctx); err != nil {
@@ -255,13 +268,15 @@ func (s *Store) englishLabels(ctx context.Context) error {
 }
 
 const msgCols = `id, from_me, ts, text, status, kind, w, h, file, thumb, edited, quote_id, quote_text, quote_from_me, forwarded,
-	quote_name, sender, sender_name, mentions, caption, size, mention_jids`
+	quote_name, sender, sender_name, mentions, caption, size, mention_jids,
+	COALESCE((SELECT group_concat(emoji || char(31) || who, char(30)) FROM (SELECT emoji, who FROM reactions WHERE rchat = chat AND rmsg = id ORDER BY rts)), '')`
 
 func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
 	var m Msg
-	var mentions, mentionJIDs string
+	var mentions, mentionJIDs, reacted string
 	err := row.Scan(&m.ID, &m.FromMe, &m.TS, &m.Text, &m.Status, &m.Kind, &m.W, &m.H, &m.File, &m.Thumb, &m.Edited,
-		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size, &mentionJIDs)
+		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size, &mentionJIDs, &reacted)
+	m.Reactions = core.Tally(core.ParseReacted(reacted))
 	if mentions != "" {
 		m.Mentions = strings.Split(mentions, "\n")
 	}
@@ -302,6 +317,15 @@ func (s *Store) SetName(ctx context.Context, chat, name string) error {
 // Edit rewrites a message's text after an edit.
 func (s *Store) Edit(ctx context.Context, chat, id, text string) (*Msg, error) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET text = ?, edited = 1 WHERE chat = ? AND id = ?`, text, chat, id); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, id)
+}
+
+// EditTagged is Edit for the user's own message, which also replaces who it tags.
+func (s *Store) EditTagged(ctx context.Context, chat, id, text string, names, jids []string) (*Msg, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET text = ?, edited = 1, mentions = ?, mention_jids = ? WHERE chat = ? AND id = ?`,
+		text, strings.Join(names, "\n"), strings.Join(jids, "\n"), chat, id); err != nil {
 		return nil, err
 	}
 	return s.Get(ctx, chat, id)

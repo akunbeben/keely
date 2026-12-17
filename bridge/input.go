@@ -238,12 +238,6 @@ func contentOf(m *waE2E.Message) Msg {
 	if e := m.GetExtendedTextMessage(); e != nil {
 		return Msg{Text: e.GetText()}
 	}
-	label := func(name, caption string) Msg {
-		if caption = strings.TrimSpace(caption); caption != "" {
-			return Msg{Text: name + " · " + caption}
-		}
-		return Msg{Text: name}
-	}
 	if img := m.GetImageMessage(); img != nil {
 		media, _ := proto.Marshal(img)
 		return Msg{Kind: core.KindImage, Text: img.GetCaption(), W: int(img.GetWidth()), H: int(img.GetHeight()),
@@ -275,15 +269,20 @@ func contentOf(m *waE2E.Message) Msg {
 	}
 	if a := m.GetAudioMessage(); a != nil {
 		media, _ := proto.Marshal(a)
-		return Msg{Kind: core.KindAudio, Text: "[Voice message]", Size: int64(a.GetFileLength()), Media: media}
+		// The caption holds how long it runs, as a call's does.
+		return Msg{Kind: core.KindAudio, Text: "[Voice message]", Caption: core.Clock(int64(a.GetSeconds())), Size: int64(a.GetFileLength()), Media: media}
 	}
 	switch {
 	case m.GetDocumentWithCaptionMessage() != nil:
 		return contentOf(m.GetDocumentWithCaptionMessage().GetMessage())
 	case m.GetLocationMessage() != nil:
-		return Msg{Text: "[Location]"}
+		l := m.GetLocationMessage()
+		return Msg{Text: core.Place(l.GetName(), l.GetAddress(), l.GetDegreesLatitude(), l.GetDegreesLongitude())}
+	case m.GetLiveLocationMessage() != nil:
+		l := m.GetLiveLocationMessage()
+		return Msg{Text: core.Place(l.GetCaption(), "", l.GetDegreesLatitude(), l.GetDegreesLongitude())}
 	case m.GetContactMessage() != nil:
-		return label("[Contact]", m.GetContactMessage().GetDisplayName())
+		return Msg{Text: core.ContactCard(m.GetContactMessage().GetDisplayName(), m.GetContactMessage().GetVcard())}
 	}
 	return Msg{}
 }

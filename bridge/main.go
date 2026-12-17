@@ -41,6 +41,7 @@ type Bridge struct {
 	cli     *whatsmeow.Client
 	running bool   // a login or connect attempt owns cli
 	open    string // chat the UI shows
+	peeking bool   // it shows without being read: nothing in it is marked read
 	focused bool   // whether the UI window has focus
 	dirty   chan struct{}
 
@@ -324,9 +325,11 @@ func (b *Bridge) link(cli *whatsmeow.Client) {
 	}
 }
 
-func (b *Bridge) setOpen(jid string) {
+// setOpen says which chat the UI shows. peek: the user looks without reading, so the chat is
+// never the active one.
+func (b *Bridge) setOpen(jid string, peek bool) {
 	b.mu.Lock()
-	b.open = jid
+	b.open, b.peeking = jid, peek
 	b.mu.Unlock()
 }
 
@@ -340,7 +343,7 @@ func (b *Bridge) setFocused(on bool) {
 func (b *Bridge) active() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.focused {
+	if !b.focused || b.peeking {
 		return ""
 	}
 	return b.open

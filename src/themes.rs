@@ -147,6 +147,7 @@ impl State {
         let open = !self.themes.open;
         self.sched_view = false;
         self.archived_view = false;
+        self.close_shelf();
         self.themes.open = open;
         self.themes.show_installed();
         if open {

@@ -187,6 +187,37 @@ fn digits(s: &str) -> Option<String> {
     (d.len() >= 8 && d.bytes().all(|b| b.is_ascii_digit())).then_some(d)
 }
 
+/// What a search reads as when it holds a phone number and nothing else.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// A number with its country code, as "+6281234567890".
+    Number(String),
+    /// A number that starts with 0: WhatsApp needs the country code instead.
+    Local,
+}
+
+/// Reads a search as a phone number to start a chat with: "+62 812-3456-7890", "62812 3456 7890".
+pub fn typed_number(text: &str) -> Option<Typed> {
+    let t = text.trim();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')' | '.')) {
+        return None;
+    }
+    let d: String = t.chars().filter(char::is_ascii_digit).collect();
+    match d.len() {
+        8..=15 if d.starts_with('0') => Some(Typed::Local),
+        8..=15 => Some(Typed::Number(format!("+{d}"))),
+        _ => None,
+    }
+}
+
+/// The number typed in a search, with its country code.
+pub fn phone_query(text: &str) -> Option<String> {
+    match typed_number(text)? {
+        Typed::Number(n) => Some(n),
+        Typed::Local => None,
+    }
+}
+
 /// A contact's name as shown: a number is formatted, and in sensor mode masked past its
 /// country code ("+62 •••-••••-••••"), as it identifies the person.
 pub fn name(s: &str, sensor: bool) -> String {
@@ -241,6 +272,16 @@ mod tests {
         assert_eq!(r.links, vec![4..25]);
         assert_eq!(links("*see* https://a.id, www.b.id"), ["https://a.id", "www.b.id"]);
         assert_eq!(r.text, "see https://example.com/a, ok");
+    }
+
+    #[test]
+    fn reads_a_typed_number() {
+        assert_eq!(phone_query("+62 812-3456-7890").as_deref(), Some("+6281234567890"));
+        assert_eq!(phone_query("62812 3456 7890").as_deref(), Some("+6281234567890"));
+        assert_eq!(typed_number("0812 3456 7890"), Some(Typed::Local));
+        for s in ["", "budi", "budi 0812", "123", "+62 812 abc"] {
+            assert_eq!(typed_number(s), None, "{s:?}");
+        }
     }
 
     #[test]

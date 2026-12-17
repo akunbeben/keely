@@ -376,3 +376,33 @@ func TestScheduledForward(t *testing.T) {
 		t.Errorf("agent adds a text: %+v %v", got, err)
 	}
 }
+
+func TestPlaceAndContactCard(t *testing.T) {
+	if got := Place("Kantor", "Jl. Sudirman 1", -6.2, 106.8); got != "📍 Kantor\nJl. Sudirman 1\nhttps://maps.google.com/?q=-6.200000,106.800000" {
+		t.Errorf("place = %q", got)
+	}
+	if got := Place("", "", 0, 0); got != "📍 Location" {
+		t.Errorf("empty place = %q", got)
+	}
+	card := "BEGIN:VCARD\nVERSION:3.0\nFN:Sari\nitem1.TEL;waid=6281234567890:+62 812-3456-7890\nTEL;type=HOME:(021) 555 0100\nEND:VCARD"
+	if got := ContactCard("Sari", card); got != "👤 Sari\n+6281234567890\n0215550100" {
+		t.Errorf("card = %q", got)
+	}
+	if Clock(65) != "1:05" || Clock(0) != "" {
+		t.Errorf("clock = %q, %q", Clock(65), Clock(0))
+	}
+}
+
+func TestTallyAndToggle(t *testing.T) {
+	line := "👍\x1f1@s.whatsapp.net\x1e❤️\x1fme\x1e👍\x1f2@s.whatsapp.net"
+	got := Tally(ParseReacted(line))
+	if len(got) != 2 || got[0] != (Reaction{Emoji: "👍", N: 2}) || got[1] != (Reaction{Emoji: "❤️", N: 1, Mine: true}) {
+		t.Errorf("tally = %+v", got)
+	}
+	if Tally(ParseReacted("")) != nil {
+		t.Error("no reactions should be nil")
+	}
+	if Toggle("👍", "👍") != "" || Toggle("👍", "❤️") != "❤️" || Toggle("", "👍") != "👍" {
+		t.Error("toggle")
+	}
+}

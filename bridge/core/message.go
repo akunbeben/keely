@@ -332,6 +332,69 @@ func (c Call) Message() (m Msg, ok bool) {
 }
 
 // duration as WhatsApp shows a call's length: 0:42, 12:05, 1:02:09.
+// Clock is how long something runs, as "1:05". "" for nothing.
+func Clock(secs int64) string {
+	if secs <= 0 {
+		return ""
+	}
+	return duration(secs)
+}
+
+// Place is a shared location as text: its name and address, then a map link the chat can open.
+func Place(name, address string, lat, lng float64) string {
+	lines := []string{"📍 Location"}
+	if name = strings.TrimSpace(name); name != "" {
+		lines[0] = "📍 " + name
+	}
+	if address = strings.TrimSpace(address); address != "" && address != name {
+		lines = append(lines, address)
+	}
+	if lat != 0 || lng != 0 {
+		lines = append(lines, fmt.Sprintf("https://maps.google.com/?q=%.6f,%.6f", lat, lng))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ContactCard is a shared contact as text: the name, then each phone number of its vCard with
+// its country code, so a chat can be started with it.
+func ContactCard(name, vcard string) string {
+	lines := []string{"👤 " + strings.TrimSpace(name)}
+	if strings.TrimSpace(name) == "" {
+		lines[0] = "👤 Contact"
+	}
+	seen := map[string]bool{}
+	for _, l := range strings.Split(vcard, "\n") {
+		head, value, ok := strings.Cut(strings.TrimSpace(l), ":")
+		if !ok || !strings.HasPrefix(strings.ToUpper(head), "TEL") && !strings.Contains(strings.ToUpper(head), ".TEL") {
+			continue
+		}
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, value)
+		// WhatsApp puts the account's own number in "waid=", which always has the country code.
+		if _, id, ok := strings.Cut(strings.ToLower(head), "waid="); ok {
+			if end := strings.IndexAny(id, ";:"); end >= 0 {
+				id = id[:end]
+			}
+			digits = id
+		}
+		if len(digits) < 7 || seen[digits] {
+			continue
+		}
+		seen[digits] = true
+		// A number written without its country code stays as written.
+		if strings.HasPrefix(digits, "0") {
+			lines = append(lines, digits)
+		} else {
+			lines = append(lines, "+"+digits)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func duration(secs int64) string {
 	h, m, s := secs/3600, secs/60%60, secs%60
 	if h > 0 {

@@ -1,7 +1,7 @@
 //! Sample states for headless renders: `cargo run -- --snap out.png --scene chat`.
 
 use crate::bridge::{Chat, Msg};
-use crate::{Conn, Dialog, Open, State};
+use crate::{Conn, Open, State};
 
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("login", login),
@@ -27,7 +27,143 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("simple-help", simple_help),
     ("themes", themes),
     ("themes-found", themes_found),
+    ("ask", ask_chat),
+    ("ask-msg", ask_msg),
+    ("leader", leader),
+    ("found", found),
+    ("voice", voice),
+    ("peek", peek),
+    ("simple-ask", simple_ask),
+    ("saved", saved),
+    ("gallery", gallery),
+    ("followup", followup),
 ];
+
+/// The saved messages, with picks, a saved mark and a message that can still be taken back.
+fn saved(s: &mut State) {
+    chat(s);
+    s.attachments.clear();
+    s.reply = None;
+    s.draft.clear();
+    let t = now();
+    let (jid, name) = (s.open.as_ref().map(|o| o.jid.clone()).unwrap_or_default(), "Alex Morgan".to_owned());
+    let n = s.messages.len();
+    let keep = |m: &Msg, remind| crate::local::Saved { jid: jid.clone(), id: m.id.clone(), chat: name.clone(), line: m.line(), ts: m.ts, remind };
+    s.local.saved = vec![keep(&s.messages[n - 1], Some(t + 3 * 3600)), keep(&s.messages[n - 3], None)];
+    s.marks = [s.messages[n - 2].id.clone(), s.messages[n - 3].id.clone()].into();
+    s.held = Some((crate::local::Held { jid: jid.clone(), text: "I'll send the summary after lunch".into(), ..Default::default() }, std::time::Instant::now() + std::time::Duration::from_secs(5)));
+    s.local.mentioned.insert(s.chats[1].jid.clone());
+    s.local.quiet = Some((0, 24));
+    s.local_rev += 1;
+    s.shelf = Some(crate::shelf::Shelf::Saved);
+    s.pane = crate::Pane::List;
+}
+
+/// A chat's gallery of links.
+fn gallery(s: &mut State) {
+    chat(s);
+    let t = now();
+    let (jid, name) = (s.open.as_ref().map(|o| o.jid.clone()).unwrap_or_default(), "Alex Morgan".to_owned());
+    s.shelf = Some(crate::shelf::Shelf::Gallery { jid, name, part: crate::shelf::Part::Links });
+    s.gallery = vec![
+        Msg { id: "g1".into(), ts: t - 900, text: "https://github.com/acme/web/pull/53".into(), from_me: true, ..Default::default() },
+        Msg { id: "g2".into(), ts: t - 90_000, text: "the doc is here https://docs.example.com/onboarding".into(), ..Default::default() },
+        Msg { id: "g3".into(), ts: t - 400_000, text: "https://status.example.com".into(), ..Default::default() },
+    ];
+    s.pane = crate::Pane::List;
+    s.shelf_cursor = 1;
+}
+
+/// The overview with a question nobody answered, and the mention filter.
+fn followup(s: &mut State) {
+    chats(s);
+    let t = now();
+    let c = &mut s.chats[4];
+    c.last_from_me = true;
+    c.last_text = "has the invoice been paid?".into();
+    c.last_ts = t - 2 * 86_400;
+    c.last_status = 3;
+    let jid = s.chats[1].jid.clone();
+    s.local.mentioned.insert(jid);
+    s.chats_rev += 1;
+    s.local_rev += 1;
+}
+
+/// A group looked at without being read.
+fn peek(s: &mut State) {
+    group(s);
+    s.peeking = true;
+    s.draft.clear();
+    s.mode = crate::Mode::Normal;
+    s.msel = Some(s.messages.len() - 1);
+    s.unread_mark = s.messages.last().map(|m| (m.id.clone(), 1));
+}
+
+/// The Simple style with a question in a chat's row and a saved reply offered.
+fn simple_ask(s: &mut State) {
+    voice(s);
+    s.style = crate::simple::Style::Simple;
+    s.msel = None;
+    let c = &s.chats[3];
+    s.ask = Some(crate::ask::Ask { what: crate::ask::What::ClearChat, jid: c.jid.clone(), id: String::new(), name: c.name.clone(), in_chat: false, more: Vec::new() });
+    s.local.snippets.insert("pagi".into(), "pagi mas, izin update progress ya".into());
+    s.draft.replace_text("/pa");
+    s.mode = crate::Mode::Insert;
+    s.pane = crate::Pane::Chat;
+}
+
+/// A search that found a contact and messages.
+fn found(s: &mut State) {
+    chats(s);
+    s.search.replace_text("report");
+    s.contacts = vec![crate::bridge::Member { jid: "628125550199@s.whatsapp.net".into(), name: "Reporting Desk".into() }];
+    let hit = |i: usize, text: &str, ts: i64| crate::bridge::Hit { jid: s.chats[i].jid.clone(), name: s.chats[i].name.clone(), msg: Msg { id: format!("h{i}"), ts, text: text.into(), ..Default::default() } };
+    let t = now();
+    s.scene_hits("report", vec![hit(0, "I'll update the report too", t - 600), hit(2, "sure, I'll send this week's report tomorrow", t - 90_000)]);
+    s.pane = crate::Pane::List;
+    s.cursor = 1;
+}
+
+/// A chat with voice messages and the marks Keely keeps for itself.
+fn voice(s: &mut State) {
+    chat(s);
+    s.attachments.clear();
+    s.reply = None;
+    s.draft.clear();
+    let t = now();
+    s.messages.push(Msg { id: "a1".into(), ts: t - 60, kind: "audio".into(), text: "[Voice message]".into(), caption: "0:42".into(), size: 61_000, file: "/tmp/x.ogg".into(), ..Default::default() });
+    s.messages.push(Msg { id: "a2".into(), from_me: true, ts: t - 30, kind: "audio".into(), text: "[Voice message]".into(), caption: "1:05".into(), size: 98_000, status: 3, ..Default::default() });
+    s.msel = Some(s.messages.len() - 1);
+    let n = s.messages.len();
+    s.messages[n - 3].reactions = vec![crate::bridge::Reaction { emoji: "👍".into(), n: 2, mine: true }, crate::bridge::Reaction { emoji: "🙏".into(), n: 1, mine: false }];
+    s.unread_mark = Some(("a1".into(), 1));
+    s.local.toggle_mute(&s.chats[1].jid.clone());
+    s.chats[3].needs_reply = true;
+    s.local.snooze(&s.chats[4].jid.clone(), t + 7200);
+    s.local_rev += 1;
+}
+
+/// The question before a chat is deleted, in the sidebar.
+fn ask_chat(s: &mut State) {
+    chat(s);
+    s.pane = crate::Pane::List;
+    let c = &s.chats[2];
+    s.cursor = 2;
+    s.ask = Some(crate::ask::Ask { what: crate::ask::What::DeleteChat, jid: c.jid.clone(), id: String::new(), name: c.name.clone(), in_chat: false, more: Vec::new() });
+}
+
+/// The question before a message is deleted, above the composer.
+fn ask_msg(s: &mut State) {
+    simple(s);
+    let id = s.messages.last().map(|m| m.id.clone()).unwrap_or_default();
+    s.ask = Some(crate::ask::Ask { what: crate::ask::What::DeleteMsg { everyone: true }, jid: "x".into(), id, name: String::new(), in_chat: true, more: Vec::new() });
+}
+
+/// The panel of what can follow Space.
+fn leader(s: &mut State) {
+    chat(s);
+    s.pending = " ".into();
+}
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -50,7 +186,7 @@ fn simple_chats(s: &mut State) {
 
 fn simple_help(s: &mut State) {
     simple(s);
-    s.dialog = Some(Dialog::Help);
+    s.help_view = true;
 }
 
 /// The theme list, with the themes in the file `KEELY_THEMES` names. `KEELY_THEME` is in use.
@@ -189,12 +325,12 @@ fn chat(s: &mut State) {
 
 fn help(s: &mut State) {
     chat(s);
-    s.dialog = Some(Dialog::Help);
+    s.help_view = true;
 }
 
 fn new_chat(s: &mut State) {
     chats(s);
-    s.dialog = Some(Dialog::NewChat);
+    s.search.replace_text("+62 812 5550 142");
 }
 
 fn photo(s: &mut State) {
@@ -333,7 +469,7 @@ fn schedule_edit(s: &mut State) {
 }
 
 fn held() -> crate::composer::Forward {
-    crate::composer::Forward { from: String::new(), id: "m4".into(), line: "Server quote 2026.pdf".into() }
+    crate::composer::Forward { from: String::new(), id: "m4".into(), line: "Server quote 2026.pdf".into(), more: Vec::new() }
 }
 
 /// A message waiting for the chat to forward it to.

@@ -58,6 +58,8 @@ type Msg struct {
 	Mentions []string `json:"mentions,omitempty"`
 	// The JIDs tagged, as WhatsApp sent them: a phone number or a LID.
 	MentionJIDs []string `json:"-"`
+	// The emoji under it, counted.
+	Reactions []Reaction `json:"reactions,omitempty"`
 
 	Media   []byte `json:"-"` // the media's details as WhatsApp gave them, to download it later
 	Preview []byte `json:"-"` // the small picture WhatsApp embeds in the message

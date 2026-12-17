@@ -118,6 +118,30 @@ pub fn video_call(color: Color) -> El {
     icon("M3 7h12v10H3zM15 10.5l6-3.5v10l-6-3.5", 22.0, 1.8, color)
 }
 
+/// A message kept to come back to.
+pub fn bookmark(color: Color) -> El {
+    icon("M7 4h10v16l-5-4l-5 4z", 18.0, 1.8, color)
+}
+
+pub fn link(color: Color) -> El {
+    icon("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1", 18.0, 1.8, color)
+}
+
+/// Quiet hours: a moon.
+pub fn moon(color: Color) -> El {
+    icon("M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z", 17.0, 1.8, color)
+}
+
+/// A muted chat: a bell struck through.
+pub fn muted(color: Color) -> El {
+    icon("M6 16.5V11a6 6 0 0 1 9.3-5M18 11v5.5l1.5 1.5H8M10 20.5h4M4 4l16 16", 14.0, 1.8, color)
+}
+
+/// A voice message.
+pub fn mic(color: Color) -> El {
+    icon("M12 3.5a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3M6 11.5a6 6 0 0 0 12 0M12 17.5V21", 20.0, 1.8, color)
+}
+
 pub fn clock(color: Color) -> El {
     icon("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18M12 7.5V12l3 2", 18.0, 2.0, color)
 }

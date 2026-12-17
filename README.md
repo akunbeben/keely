@@ -92,27 +92,57 @@ macOS only, for personal chats. The call buttons at the top right of a chat open
 
 Vim style by default. Press `?` in the app for the full list.
 
-Prefer the mouse? Click `help` at the bottom of the chat list and choose Simple. Letters then always type, and a menu button shows on each chat and message under the pointer.
+Prefer the mouse? Press `?`, or click `help` at the bottom of the chat list, and choose Simple. Letters then always type, and a menu button shows on each chat and message under the pointer.
 
 | Keys | Action |
 | --- | --- |
 | `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | Move in the chat list or the open chat (counts work: `5j`) |
 | `h` `l` | Chat list / open chat |
-| `Enter` `o` | Open chat and type · open photo · preview video or file (Quick Look on macOS) |
-| `i` `a` | Type a message; `Esc` back to Normal |
-| `J` `K`, `n` | Next / previous chat, next unread chat |
-| `/` | Search chats (`Ctrl-n` `Ctrl-p` to pick) |
+| `Enter` `o` | Open chat and type · open photo · play voice message · preview video or file (Quick Look on macOS) |
+| `i` `a` | Type a message; `Esc` back to Normal. `↑` in an empty message edits your last one |
+| `J` `K`, `n`, `Space Space` | Next / previous chat, next unread chat, the chat before this one |
+| `L` | Peek: open the chat under the cursor without marking it read. Typing in it, or `L` again, reads it |
+| `/` or `c` | Search chats, contacts and message text. Type a number with its country code to start a new chat |
+| `Tab` `⇧Tab` | Filter the chat list: All, Unread, Reply, Groups |
 | `yy`, `Space x` | Copy message, open its link |
-| `c` | New chat by phone number |
-| `r` `e` `f`, `dd` | Reply, edit, forward, delete the selected message |
+| `r` `e` `f`, `dd`, `+` | Reply, edit, forward, delete, react to the selected message |
+| `v` | Pick several messages; `f`, `yy` and `dd` then act on all of them. `Esc` lets go |
+| `Space b`, `Space B` | Save the message, show saved messages |
+| `Space g` | Media, documents and links of the chat (`Tab` changes part) |
+| `u` or `⌘Z` | Take back the message just sent, for 5 seconds |
 | `p` `u` `s`, `dd`, `Space a` | Pin, mark unread, archive, delete the chat under the cursor; show the archive |
+| `Space m` `Space h` `Space z` | Mute, mark as handled, remind me later (see [Yours alone](#yours-alone)) |
 | `Space f` | Attach photos, videos or files. Pasting a picture or copied files attaches them too |
+| `Space t`, `Space T` | Schedule the message, show scheduled messages |
+| `Space d` | Drop the reply, edit and files in the composer. `Esc` never drops files |
 | `Space s` | Sensor for screen sharing: blur chat text and pictures |
 | `Space c` | Themes; `x` removes one |
+| `gh` | Overview |
+
+A key that waits for another, such as `Space`, shows what can follow it.
+
+These work in both styles, also while typing: `⌘K` search, `⌘N` new chat, `⌘U` attach, `⌘1`…`⌘9` open a chat, `⌘[` `⌘]` previous and next chat, `⌘/` help, `Ctrl+Tab` the chat before this one. Off macOS they take Ctrl, in the Simple style only.
+
+Deleting a chat or a message, sending a scheduled message now and logging out ask first, in the row, under the message or in place of the button they are about. `y` says yes (`m` or `e` for a message: for me, for everyone), `Esc` says no.
 
 Right-click a message or a chat for the same actions.
 
 In a group, type `@` to tag someone (`Tab` picks). Groups and photos from before this version are missing or show as text. Log out (`?` → Log out) and scan again to sync them as photos.
+
+## Yours alone
+
+Some things are Keely's own and never reach WhatsApp or your phone. They live in `local.json` in the data folder.
+
+- **Mute** (`Space m`): the chat posts no notification and doesn't count on the Dock icon.
+- **Handled** (`Space h`): the chat leaves the Reply filter until a newer message comes.
+- **Remind me** (`Space z`, then a time): the chat comes back to Reply then, with a notification.
+- **Saved replies**: type `/+pagi pagi mas, izin update` and press Enter to save one. Type `/pagi` to use it, `/-pagi` to remove it.
+- **Mentions**: a chat where someone tags you, or answers you in a group, shows `@` until you open it, and has its own filter. A tag rings even in a muted chat.
+- **Watched words**: type `/watch invoice` and press Enter. A message with that word rings even in a muted chat. `/unwatch invoice` stops it.
+- **Quiet hours**: `/quiet 22-7` posts no notifications from 22.00 to 07.00. `/quiet off` ends it. A moon shows at the bottom of the chat list meanwhile.
+- **Saved messages** (`Space b`): kept in a list to come back to. `Space z` on a message saves it with a reminder.
+- **No answer yet**: the overview lists chats where you asked something a day ago or more and nobody answered. `Space h` dismisses one.
+- **Undo send**: a text message waits 5 seconds before it goes. `/undo off` sends at once. A message still waiting when the app closes comes back as a draft.
 
 ## License
 

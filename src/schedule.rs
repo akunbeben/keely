@@ -13,8 +13,16 @@ use crate::{State, format, fmt};
 const DEFAULT_HOUR: u32 = 8;
 
 const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+/// The same days in Indonesian, which the field reads too.
+const HARI: [&[&str]; 7] = [&["senin", "sen"], &["selasa", "sel"], &["rabu", "rab"], &["kamis", "kam"], &["jumat", "jum'at", "jum"], &["sabtu", "sab"], &["minggu", "ahad", "min"]];
+
+/// The weekday a word names, from Monday as 0, in English ("wed", "wednesday") or Indonesian ("rabu").
+fn weekday_of(w: &str) -> Option<usize> {
+    WEEKDAYS.iter().position(|d| *d == w || (w.len() >= 3 && d.starts_with(w))).or_else(|| HARI.iter().position(|names| names.contains(&w)))
+}
 
 /// Reads a send time: "17:30", "17.30", "tomorrow 8", "monday 09:00", "16/12 14:00", "30m", "2h".
+/// Indonesian reads the same way: "besok 8", "senin jam 9", "lusa", "30 menit", "2 jam".
 /// A bare time already past today means tomorrow. `None` unless it's after `now`.
 pub fn parse_when(input: &str, now: DateTime<Local>) -> Option<DateTime<Local>> {
     let s = input.trim().to_lowercase();
@@ -24,7 +32,7 @@ pub fn parse_when(input: &str, now: DateTime<Local>) -> Option<DateTime<Local>> 
     let today = now.date_naive();
     let (mut date, mut time, mut weekday) = (None, None, false);
     for w in s.split_whitespace() {
-        if let Some(i) = WEEKDAYS.iter().position(|d| *d == w || (w.len() >= 3 && d.starts_with(w))) {
+        if let Some(i) = weekday_of(w) {
             let ahead = (i as i64 - today.weekday().num_days_from_monday() as i64).rem_euclid(7);
             date = Some(today + Duration::days(ahead));
             weekday = true;
@@ -32,9 +40,10 @@ pub fn parse_when(input: &str, now: DateTime<Local>) -> Option<DateTime<Local>> 
         }
         match w {
             // "today" pins today: a time already past is refused, not moved to tomorrow.
-            "today" => date = Some(today),
-            "at" | "on" => {}
-            "tomorrow" | "tmr" | "tmrw" => date = Some(today + Duration::days(1)),
+            "today" | "ini" => date = Some(today),
+            "at" | "on" | "jam" | "pukul" | "pk" | "hari" => {}
+            "tomorrow" | "tmr" | "tmrw" | "besok" | "bsk" => date = Some(today + Duration::days(1)),
+            "lusa" => date = Some(today + Duration::days(2)),
             _ => match (clock_time(w), day_month(w, today)) {
                 (Some(t), _) => time = Some(t),
                 (_, Some(d)) => date = Some(d),
@@ -84,9 +93,9 @@ fn relative(s: &str) -> Option<Duration> {
     let digits = s.find(|c: char| !c.is_ascii_digit())?;
     let n: i64 = s[..digits].parse().ok().filter(|n| *n > 0)?;
     match s[digits..].trim() {
-        "m" | "min" | "mins" | "minute" | "minutes" => Some(Duration::minutes(n)),
-        "h" | "hr" | "hrs" | "hour" | "hours" => Some(Duration::hours(n)),
-        "d" | "day" | "days" => Some(Duration::days(n)),
+        "m" | "min" | "mins" | "minute" | "minutes" | "menit" | "mnt" => Some(Duration::minutes(n)),
+        "h" | "hr" | "hrs" | "hour" | "hours" | "jam" => Some(Duration::hours(n)),
+        "d" | "day" | "days" | "hari" => Some(Duration::days(n)),
         _ => None,
     }
 }
@@ -203,6 +212,8 @@ impl State {
             Some("Pick a time first")
         } else if self.editing.is_some() {
             Some("Finish editing first")
+        } else if self.forward.as_ref().is_some_and(|f| !f.more.is_empty()) {
+            Some("Schedule one forwarded message at a time")
         } else {
             None
         };
@@ -242,6 +253,7 @@ impl State {
         self.sched_view = !self.sched_view;
         self.archived_view = false;
         self.themes.open = false;
+        self.close_shelf();
         self.sched_cursor = 0;
         self.pane = crate::Pane::List;
     }
@@ -276,9 +288,7 @@ impl State {
         if m.state == "sending" {
             return;
         }
-        if self.dialog.is_some() {
-            self.close_dialog(tx);
-        }
+        self.ask = None;
         let name = self.chats.iter().find(|c| c.jid == m.jid).map(|c| c.name.clone()).unwrap_or_default();
         self.open_chat(m.jid.clone(), name, false, tx);
         self.load_edit(m);
@@ -294,7 +304,7 @@ impl State {
             files: m.files.iter().map(Into::into).collect(),
             reply: Some(m.reply).filter(|r| !r.is_empty()),
             // What it forwards is the bridge's: shown here, not changed.
-            forward: m.forward.map(|f| Forward { from: String::new(), id: String::new(), line: f.line() }),
+            forward: m.forward.map(|f| Forward { from: String::new(), id: String::new(), line: f.line(), more: Vec::new() }),
             tagged: m.mentions,
         });
         self.scheduling = true;
@@ -391,6 +401,9 @@ fn item(s: &State, m: &Scheduled, p: &Pal) -> El {
     let mut r = row().key(format!("sched/{id}")).w_full().px(10.0).py(6.0).gap(10.0).center_y().radius(8.0)
         .fill(p.field)
         .child(col().grow(1.0).shrink().gap(2.0).child(head).child(body));
+    if let Some(a) = s.asking_sched(&m.id, true) {
+        return r.border(1.5, p.danger.alpha(0.6)).child(crate::ask::buttons(a, !s.style.is_simple(), p));
+    }
     if m.state != "sending" {
         let (a, b, c) = (id.clone(), id.clone(), id);
         r = r
@@ -399,7 +412,10 @@ fn item(s: &State, m: &Scheduled, p: &Pal) -> El {
             .child(
                 el().key(format!("sched-x/{c}")).role("button").label("Delete schedule").size(26.0, 26.0).radius(13.0).center().hover_fill(p.hover)
                     .child(text("✕").font(ty::SMALL).color(p.muted))
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.sched_cancel(&c, tx)),
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        let jid = s.open.as_ref().map(|o| o.jid.clone()).unwrap_or_default();
+                        s.ask(crate::ask::Ask { what: crate::ask::What::DeleteSched, jid, id: c.clone(), name: String::new(), in_chat: true, more: Vec::new() }, tx);
+                    }),
             );
     }
     r
@@ -481,7 +497,7 @@ pub fn bar(s: &State, p: &Pal) -> El {
     let field = text_input(&s.when, ty::PREVIEW)
         .key("when")
         .label("Send time")
-        .placeholder("monday 9, 30m", p.faint)
+        .placeholder("monday 9, besok 8, 30m", p.faint)
         .color(p.text)
         .caret_color(p.accent)
         .w(240.0)
@@ -558,7 +574,7 @@ pub fn sidebar_list(s: &State, p: &Pal) -> El {
     if s.scheduled.is_empty() {
         return col().w_full().pt(24.0).center().child(text("No scheduled messages").font(ty::PREVIEW).color(p.faint));
     }
-    let mut list = col().key("sched-list").role("listbox").label("Terjadwal").w_full().px(8.0).pb(8.0).gap(2.0);
+    let mut list = col().key("sched-list").role("listbox").label("Scheduled").w_full().px(8.0).pb(8.0).gap(2.0);
     let editing = s.sched_edit.as_ref().map(|e| e.id.as_str());
     for (i, m) in s.scheduled.iter().enumerate() {
         let cursor = s.pane == crate::Pane::List && i == s.sched_cursor;
@@ -580,6 +596,10 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
     }
     let preview = text(m.preview()).font(ty::PREVIEW).color(p.muted).truncate().grow(1.0).shrink();
     line2 = line2.child(if s.sensor && !cursor { preview.blur(5.0) } else { preview });
+    let asking = s.asking_sched(&m.id, false);
+    if let Some(a) = asking {
+        line2 = row().w_full().child(crate::ask::buttons(a, !s.style.is_simple(), p));
+    }
     let jid = m.jid.clone();
     let mut r = row().key(format!("sched-row/{}", m.id)).role("option").label(name.clone()).w_full().h(68.0).px(10.0).gap(12.0).center_y().radius(12.0)
         .fill(if selected { p.selected } else if cursor { p.hover } else { Color::TRANSPARENT })
@@ -595,8 +615,10 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
             let name = s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
             s.open_chat(jid.clone(), name, false, tx);
         });
-    if cursor {
-        r = r.border(1.5, p.accent.alpha(0.7));
+    if asking.is_some() {
+        r = r.border(1.5, p.danger.alpha(0.6));
+    } else if cursor {
+        r = r.border(1.5, p.accent.alpha(0.55));
     }
     r
 }
@@ -639,6 +661,14 @@ mod tests {
         assert_eq!(parse_when("30m", now()).map(hm), Some((15, 10, 30)));
         assert_eq!(parse_when("2 hours", now()).map(hm), Some((15, 12, 0)));
         assert_eq!(parse_when("today 13:00", now()).map(hm), Some((15, 13, 0)));
+        // Indonesian words read the same way.
+        assert_eq!(parse_when("besok jam 8", now()).map(hm), Some((16, 8, 0)));
+        assert_eq!(parse_when("lusa", now()).map(hm), Some((17, 8, 0)));
+        assert_eq!(parse_when("rabu pukul 13.15", now()).map(hm), Some((17, 13, 15)));
+        assert_eq!(parse_when("senin 9", now()).map(hm), Some((22, 9, 0)));
+        assert_eq!(parse_when("hari ini 13:00", now()).map(hm), Some((15, 13, 0)));
+        assert_eq!(parse_when("30 menit", now()).map(hm), Some((15, 10, 30)));
+        assert_eq!(parse_when("2 jam", now()).map(hm), Some((15, 12, 0)));
     }
 
     #[test]
