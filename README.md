@@ -4,6 +4,8 @@
 
 A keyboard-first desktop client for WhatsApp, built with [Rune](https://github.com/anomalyco/rune). Personal and group chats only.
 
+It stays light: a native app with no browser inside, no CPU while idle, and photos and pictures decoded only when they're on screen. The WhatsApp bridge runs in about 25 MB.
+
 > [!WARNING]
 > Keely is an unofficial client, built on [whatsmeow](https://github.com/tulir/whatsmeow). It is not affiliated with WhatsApp or Meta, and using it may break WhatsApp's Terms of Service and get your account banned.
 
