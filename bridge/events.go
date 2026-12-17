@@ -38,13 +38,13 @@ func (b *Bridge) handle(c command) {
 	case "peek":
 		// The chat shows, and stays unread here and on WhatsApp.
 		b.setOpen(c.JID, true)
-		b.fetchMissing(b.sendHistory(c.JID))
+		b.sendHistory(c.JID)
 	case "open":
 		b.setOpen(c.JID, false)
 		if c.JID == "" {
 			return // the chat was closed
 		}
-		b.fetchMissing(b.sendHistory(c.JID))
+		b.sendHistory(c.JID)
 		b.readActive()
 		if cli := b.client(); cli != nil && c.JID != "" {
 			if jid, err := types.ParseJID(c.JID); err == nil {
@@ -65,6 +65,11 @@ func (b *Bridge) handle(c command) {
 		b.send(c.JID, c.Text, c.Reply, c.Mentions)
 	case "send_file":
 		go b.sendFile(c)
+	case "fetch":
+		// A photo or sticker came into view: download it, once. Others wait to be asked.
+		if m, err := b.store.Get(b.ctx, c.JID, c.ID); err == nil && m != nil && m.File == "" && (m.Kind == core.KindImage || m.Kind == core.KindSticker) {
+			b.fetch(c.JID, c.ID)
+		}
 	case "download":
 		// Large videos and documents download when asked (see core.AutoFetchMax).
 		b.mu.Lock()
@@ -126,15 +131,6 @@ func (b *Bridge) sendHistory(chat string) (string, []Msg) {
 	}
 	b.emit(map[string]any{"t": "history", "jid": chat, "messages": msgs})
 	return chat, msgs
-}
-
-// fetchMissing downloads the photos of these messages that have none yet, newest first.
-func (b *Bridge) fetchMissing(chat string, msgs []Msg) {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if m := msgs[i]; (m.Kind == core.KindImage || m.Kind == core.KindSticker) && m.File == "" {
-			b.fetch(chat, m.ID)
-		}
-	}
 }
 
 // readActive marks the active chat read here and on WhatsApp.

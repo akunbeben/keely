@@ -240,14 +240,14 @@ impl State {
     }
 
     pub fn toggle_pin(&mut self, jid: &str) {
-        if let Some(c) = self.chats.iter().find(|c| c.jid == jid) {
+        if let Some(c) = self.chat(&jid) {
             let on = !c.pinned;
             self.send(Command::Pin { jid: jid.to_owned(), on });
         }
     }
 
     pub fn toggle_archive(&mut self, jid: &str, tx: &mut Tx) {
-        if let Some(c) = self.chats.iter().find(|c| c.jid == jid) {
+        if let Some(c) = self.chat(&jid) {
             let on = !c.archived;
             self.send(Command::Archive { jid: jid.to_owned(), on });
             self.notify(if on { "Chat archived" } else { "Chat unarchived" }, tx);
@@ -255,7 +255,7 @@ impl State {
     }
 
     pub fn toggle_read(&mut self, jid: &str) {
-        if let Some(c) = self.chats.iter().find(|c| c.jid == jid) {
+        if let Some(c) = self.chat(&jid) {
             let read = c.unread > 0 || c.marked_unread;
             self.send(Command::Mark { jid: jid.to_owned(), on: read });
         }

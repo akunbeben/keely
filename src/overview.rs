@@ -13,6 +13,13 @@ const UNREAD_ROWS: usize = 5;
 const WAITING_ROWS: usize = 5;
 const SCHED_ROWS: usize = 3;
 
+/// The overview's sections as places in the chat list.
+pub struct Lists {
+    unread: Vec<usize>,
+    waiting: Vec<usize>,
+    unanswered: Vec<usize>,
+}
+
 /// The overview's sections, as both the view and the keys read them.
 pub struct Overview<'a> {
     /// Unread chats, newest first.
@@ -38,13 +45,29 @@ impl Overview<'_> {
 
 impl State {
     pub fn overview(&self) -> Overview<'_> {
-        let mut chats: Vec<&Chat> = self.chats.iter().filter(|c| !c.archived).collect();
-        chats.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
-        let (unread, rest): (Vec<&Chat>, Vec<&Chat>) = chats.into_iter().partition(|c| c.unread > 0 || c.marked_unread);
+        let lists = self.overview_lists();
+        let pick = |v: &[usize]| v.iter().filter_map(|&i| self.chats.get(i)).collect();
+        Overview { unread: pick(&lists.unread), waiting: pick(&lists.waiting), unanswered: pick(&lists.unanswered), sched: &self.scheduled }
+    }
+
+    /// The overview's sections as places in `chats`, sorted once per change or minute.
+    fn overview_lists(&self) -> std::rc::Rc<Lists> {
         let now = crate::organize::now();
-        let unanswered = rest.iter().copied().filter(|c| self.local.unanswered(c, now)).collect();
-        let waiting = rest.into_iter().filter(|c| self.local.waiting(c, now)).collect();
-        Overview { unread, waiting, unanswered, sched: &self.scheduled }
+        // Who waits and what went unanswered turn with the clock, a minute at a time is enough.
+        let key = (self.chats_rev, self.local_rev, now / 60, self.chats.len());
+        if let Some((k, v)) = &*self.caches.overview.borrow()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let mut chats: Vec<usize> = (0..self.chats.len()).filter(|&i| !self.chats[i].archived).collect();
+        chats.sort_by_key(|&i| std::cmp::Reverse(self.chats[i].last_ts));
+        let (unread, rest): (Vec<usize>, Vec<usize>) = chats.into_iter().partition(|&i| self.chats[i].unread > 0 || self.chats[i].marked_unread);
+        let unanswered = rest.iter().copied().filter(|&i| self.local.unanswered(&self.chats[i], now)).collect();
+        let waiting = rest.into_iter().filter(|&i| self.local.waiting(&self.chats[i], now)).collect();
+        let v = std::rc::Rc::new(Lists { unread, waiting, unanswered });
+        *self.caches.overview.borrow_mut() = Some((key, v.clone()));
+        v
     }
 
     /// The keys move through the overview: no chat is open and the right pane has focus.
@@ -62,7 +85,7 @@ impl State {
     /// Opens the chat of the row under the overview's cursor.
     pub fn overview_open(&mut self, tx: &mut Tx) {
         let Some(jid) = self.overview().targets().nth(self.ov_cursor).map(str::to_owned) else { return };
-        let name = self.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+        let name = self.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
         self.open_chat(jid, name, false, tx);
     }
 }
@@ -174,7 +197,7 @@ pub fn line(s: &State, key: String, jid: &str, name: &str, line2: El, end: El, c
         .child(end)
         .on_hover_change(move |s: &mut State, on, _: &mut Tx| peek(s, &key, on))
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            let name = s.chats.iter().find(|c| c.jid == open_jid).map(|c| c.name.clone()).unwrap_or_default();
+            let name = s.chat(&open_jid).map(|c| c.name.clone()).unwrap_or_default();
             s.open_chat(open_jid.clone(), name, false, tx);
         });
     if cursor {

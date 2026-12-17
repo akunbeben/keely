@@ -95,7 +95,7 @@ pub fn message(s: &mut State, idx: usize, press: PointerPress, tx: &mut Tx) {
 }
 
 pub fn chat(s: &mut State, jid: String, pos: usize, press: PointerPress, tx: &mut Tx) {
-    let Some(c) = s.chats.iter().find(|c| c.jid == jid) else { return };
+    let Some(c) = s.chat(&jid) else { return };
     let unread = c.unread > 0 || c.marked_unread;
     let name = c.name.clone();
     let mut menu = PopupMenu::new()
@@ -130,7 +130,7 @@ pub fn chat(s: &mut State, jid: String, pos: usize, press: PointerPress, tx: &mu
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked {
         Some("open") => s.open_visible(pos, true, tx),
         Some("peek") => {
-            let name = s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+            let name = s.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
             s.peek_chat(jid.clone(), name, tx);
         }
         Some("read") => s.toggle_read(&jid),

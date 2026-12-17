@@ -44,9 +44,10 @@ pub fn contacts_for(query: &str, contacts: &[Member], chats: &[Chat]) -> Vec<usi
         return Vec::new();
     }
     let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+    let have: std::collections::HashSet<&str> = chats.iter().map(|c| c.jid.as_str()).collect();
     contacts.iter().enumerate()
         .filter(|(_, c)| c.name.to_lowercase().contains(&q) || (digits.len() >= 3 && c.jid.contains(&digits)))
-        .filter(|(_, c)| !chats.iter().any(|chat| chat.jid == c.jid))
+        .filter(|(_, c)| !have.contains(c.jid.as_str()))
         .map(|(i, _)| i)
         .take(CONTACT_ROWS)
         .collect()
@@ -64,7 +65,27 @@ fn hit_line(h: &Hit) -> String {
 
 impl State {
     /// The rows below the matching chats: contacts, then messages found for what's typed.
-    pub fn extras(&self) -> Vec<Extra> {
+    /// Built once per change: the view asks for each row of the list.
+    pub fn extras(&self) -> std::rc::Rc<[Extra]> {
+        let key = crate::cache::ExtrasKey {
+            query: self.search.text.clone(),
+            contacts: (self.contacts.as_ptr() as usize, self.contacts.len()),
+            hits: (self.hits.as_ptr() as usize, self.hits.len()),
+            hits_for: self.hits_for.clone(),
+            chats_rev: self.chats_rev,
+            views: (self.picking.is_some(), self.archived_view, self.sched_view, self.themes.open),
+        };
+        if let Some((k, v)) = &*self.caches.extras.borrow()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let v: std::rc::Rc<[Extra]> = self.build_extras().into();
+        *self.caches.extras.borrow_mut() = Some((key, v.clone()));
+        v
+    }
+
+    fn build_extras(&self) -> Vec<Extra> {
         let q = self.search.text.trim();
         if q.chars().count() < MIN_QUERY || self.archived_view || self.sched_view || self.themes.open {
             return Vec::new();

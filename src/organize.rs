@@ -80,14 +80,14 @@ impl State {
             return false;
         }
         for m in self.local.take_due_saved(t) {
-            let name = self.chats.iter().find(|c| c.jid == m.jid).map_or(format::name(&m.chat, self.sensor), |c| format::name(&c.name, self.sensor));
+            let name = self.chat(&m.jid).map_or(format::name(&m.chat, self.sensor), |c| format::name(&c.name, self.sensor));
             crate::notify::remind(&m.jid, &name);
             self.notify(format!("Reminder · {name}"), tx);
             self.save_local(tx);
         }
         let due: Vec<String> = self.local.snoozed.iter().filter(|(_, at)| **at <= t && **at >= self.next_due.unwrap_or(t)).map(|(j, _)| j.clone()).collect();
         for jid in due {
-            let name = self.chats.iter().find(|c| c.jid == jid).map(|c| format::name(&c.name, self.sensor)).unwrap_or_default();
+            let name = self.chat(&jid).map(|c| format::name(&c.name, self.sensor)).unwrap_or_default();
             if !self.focused || !self.is_open(&jid) {
                 crate::notify::remind(&jid, &name);
             }
@@ -131,7 +131,7 @@ impl State {
 
     /// Marks chat `jid` as handled: it stops waiting for a reply until a newer message comes.
     pub fn mark_handled(&mut self, jid: &str, tx: &mut Tx) {
-        let Some(c) = self.chats.iter().find(|c| c.jid == jid).cloned() else { return };
+        let Some(c) = self.chat(&jid).cloned() else { return };
         self.local.handle(&c);
         self.organised(tx);
         self.notify("Marked as handled", tx);

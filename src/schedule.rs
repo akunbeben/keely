@@ -262,7 +262,7 @@ impl State {
     pub fn open_sched_chat(&mut self, tx: &mut Tx) {
         let Some(m) = self.scheduled.get(self.sched_cursor) else { return };
         let jid = m.jid.clone();
-        let name = self.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+        let name = self.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
         self.open_chat(jid, name, false, tx);
     }
 
@@ -289,7 +289,7 @@ impl State {
             return;
         }
         self.ask = None;
-        let name = self.chats.iter().find(|c| c.jid == m.jid).map(|c| c.name.clone()).unwrap_or_default();
+        let name = self.chat(&m.jid).map(|c| c.name.clone()).unwrap_or_default();
         self.open_chat(m.jid.clone(), name, false, tx);
         self.load_edit(m);
         self.insert_composer(tx);
@@ -375,7 +375,7 @@ impl State {
     }
 
     fn chat_name(&self, jid: &str) -> String {
-        let name = self.chats.iter().find(|c| c.jid == jid).map_or(jid, |c| c.name.as_str());
+        let name = self.chat(&jid).map_or(jid, |c| c.name.as_str());
         format::name(name, self.sensor)
     }
 }
@@ -612,7 +612,7 @@ fn sidebar_row(s: &State, m: &Scheduled, i: usize, cursor: bool, selected: bool,
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.sched_cursor = i;
-            let name = s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+            let name = s.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
             s.open_chat(jid.clone(), name, false, tx);
         });
     if asking.is_some() {
@@ -629,7 +629,7 @@ pub fn overview_row(s: &State, m: &Scheduled, cursor: bool, p: &Pal) -> El {
     let preview = m.preview();
     let label = m.state_label().map(|l| format!("{l} · ")).unwrap_or_default();
     let line2 = text(format!("{label}{preview}")).font(ty::PREVIEW).color(if alert { p.danger } else { p.muted }).truncate().grow(1.0).shrink();
-    let name = s.chats.iter().find(|c| c.jid == m.jid).map_or(m.jid.as_str(), |c| c.name.as_str());
+    let name = s.chat(&m.jid).map_or(m.jid.as_str(), |c| c.name.as_str());
     let when = text(fmt::when(m.at)).font(ty::META).color(if alert { p.danger } else { p.accent });
     crate::overview::line(s, format!("ov-sched/{}", m.id), &m.jid, name, line2, when, cursor, p)
 }

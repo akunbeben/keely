@@ -59,3 +59,28 @@ pub fn upsert(msgs: &mut Vec<Msg>, msg: Msg) -> bool {
         }
     }
 }
+
+/// Lists the view derives from the state and reads many times a frame: each is built once and
+/// kept until what it was built from changes. Each key holds every input the list reads.
+#[derive(Default)]
+pub struct Derived {
+    pub extras: std::cell::RefCell<Option<(ExtrasKey, std::rc::Rc<[crate::find::Extra]>)>>,
+    pub reminders: std::cell::RefCell<Option<((u64, i64, usize, usize), std::rc::Rc<[crate::local::Reminder]>)>>,
+    /// Where each chat is in `chats`, by jid.
+    pub chat_index: std::cell::RefCell<Option<((u64, usize, usize), std::rc::Rc<std::collections::HashMap<String, usize>>)>>,
+    /// How many chats each filter shows.
+    pub filter_counts: std::cell::Cell<Option<((u64, u64, i64), [usize; 5])>>,
+    pub overview: std::cell::RefCell<Option<((u64, u64, i64, usize), std::rc::Rc<crate::overview::Lists>)>>,
+}
+
+/// What the search rows are built from. Pointers stand for lists replaced whole.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtrasKey {
+    pub query: String,
+    pub contacts: (usize, usize),
+    pub hits: (usize, usize),
+    pub hits_for: String,
+    pub chats_rev: u64,
+    /// Forwarding, the archive, the scheduled list, the themes.
+    pub views: (bool, bool, bool, bool),
+}

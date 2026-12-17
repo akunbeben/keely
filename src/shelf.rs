@@ -63,10 +63,24 @@ fn gallery_line(m: &Msg, part: Part) -> String {
 }
 
 impl State {
+    /// Every reminder as the views list them, built once per change or second.
+    pub fn reminders(&self) -> std::rc::Rc<[crate::local::Reminder]> {
+        let now = crate::organize::now();
+        let key = (self.local_rev, now, self.local.snoozed.len(), self.local.saved.len());
+        if let Some((k, v)) = &*self.caches.reminders.borrow()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let v: std::rc::Rc<[crate::local::Reminder]> = self.local.reminders(now).into();
+        *self.caches.reminders.borrow_mut() = Some((key, v.clone()));
+        v
+    }
+
     pub fn shelf_len(&self) -> usize {
         match &self.shelf {
             Some(Shelf::Saved) => self.local.saved.len(),
-            Some(Shelf::Reminders) => self.local.reminders(crate::organize::now()).len(),
+            Some(Shelf::Reminders) => self.reminders().len(),
             Some(Shelf::Gallery { .. }) => self.gallery.len(),
             None => 0,
         }
@@ -99,7 +113,7 @@ impl State {
     /// Shows the gallery of the chat the keys act on.
     pub fn open_gallery(&mut self, tx: &mut Tx) {
         let Some(jid) = self.target_chat() else { return };
-        let name = self.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+        let name = self.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
         self.show_shelf(Some(Shelf::Gallery { jid, name, part: Part::Media }));
         self.ask_gallery();
         self.normal(Pane::List, tx);
@@ -140,14 +154,14 @@ impl State {
                 Some(m) => (jid.clone(), name.clone(), m.id.clone()),
                 None => return,
             },
-            Some(Shelf::Reminders) => match self.local.reminders(crate::organize::now()).get(i) {
+            Some(Shelf::Reminders) => match self.reminders().get(i) {
                 Some(r) => (r.jid.clone(), String::new(), r.id.clone().unwrap_or_default()),
                 None => return,
             },
             None => return,
         };
         self.shelf_cursor = i;
-        let name = self.chats.iter().find(|c| c.jid == jid).map_or(name, |c| c.name.clone());
+        let name = self.chat(&jid).map_or(name, |c| c.name.clone());
         self.open_chat(jid, name, false, tx);
         if !id.is_empty() {
             self.jump_to(&id, tx);
@@ -157,7 +171,7 @@ impl State {
     /// Lets go of the kept message under the cursor.
     pub fn unsave_row(&mut self, tx: &mut Tx) {
         if self.shelf == Some(Shelf::Reminders) {
-            let all = self.local.reminders(crate::organize::now());
+            let all = self.reminders();
             let Some(r) = all.get(self.shelf_cursor) else { return };
             self.local.cancel_reminder(r);
             self.shelf_cursor = self.shelf_cursor.min(all.len().saturating_sub(2));
@@ -209,7 +223,7 @@ pub fn short_when(at: i64, now: i64) -> String {
 /// The row at the top of the chat list that opens the reminders, while there are any. Its badge
 /// counts them, and turns to the accent once one is due.
 pub fn reminders_row(s: &State, p: &Pal) -> El {
-    let all = s.local.reminders(crate::organize::now());
+    let all = s.reminders();
     if all.is_empty() || s.archived_view || s.sched_view {
         return el();
     }
@@ -279,7 +293,7 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
             rows = rows.child(back("Back to chats", icons::bookmark(p.accent), p));
             for (i, m) in s.local.saved.iter().enumerate() {
                 let cursor = s.pane == Pane::List && i == s.shelf_cursor;
-                let name = format::name(s.chats.iter().find(|c| c.jid == m.jid).map_or(&m.chat, |c| &c.name), s.sensor);
+                let name = format::name(s.chat(&m.jid).map_or(&m.chat, |c| &c.name), s.sensor);
                 let lead = avatar_pic(chat_pic(s, &m.jid).filter(|_| cursor || !s.sensor), &m.jid, &name, 40.0, p.dark);
                 let tail = match m.remind {
                     Some(at) => row().gap(4.0).center_y().child(icons::clock(p.accent).size(13.0, 13.0)).child(text(fmt::when(at)).font(ty::META).color(p.accent).nowrap()),
@@ -294,9 +308,9 @@ pub fn list(s: &State, shelf: &Shelf, p: &Pal) -> El {
         Shelf::Reminders => {
             rows = rows.child(back("Back to chats", icons::bell(p.accent), p));
             let now = crate::organize::now();
-            for (i, r) in s.local.reminders(now).into_iter().enumerate() {
+            for (i, r) in s.reminders().iter().cloned().collect::<Vec<_>>().into_iter().enumerate() {
                 let cursor = s.pane == Pane::List && i == s.shelf_cursor;
-                let chat = s.chats.iter().find(|c| c.jid == r.jid);
+                let chat = s.chat(&r.jid);
                 let name = format::name(chat.map_or(r.jid.as_str(), |c| c.name.as_str()), s.sensor);
                 let lead = avatar_pic(chat_pic(s, &r.jid).filter(|_| cursor || !s.sensor), &r.jid, &name, 40.0, p.dark);
                 let line = match (&r.id, chat) {

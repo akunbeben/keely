@@ -90,6 +90,8 @@ pub struct State {
     pub chats_rev: u64,
     /// The last `visible()` answer and what it was computed from.
     visible_cache: RefCell<Option<(u64, String, bool, local::Filter, u64, Rc<[usize]>)>>,
+    /// Derived lists the view reads many times a frame, each with what it was built from.
+    pub(crate) caches: cache::Derived,
     /// Mutes, reminders, handled chats and saved replies: Keely's own, not WhatsApp's.
     pub local: local::Local,
     local_path: Option<std::path::PathBuf>,
@@ -125,6 +127,8 @@ pub struct State {
     waker: Option<rune::Waker>,
     /// Messages of the open chat in view, as the list reports them.
     pub msg_range: std::ops::Range<usize>,
+    /// Photos of the open chat already asked of the bridge, by message id.
+    fetch_asked: std::collections::HashSet<String>,
     /// Photos of the open chat, by file path.
     pub imgs: HashMap<String, Image>,
     /// Chat pictures, by file path.
@@ -237,6 +241,7 @@ impl Default for State {
             chats: Vec::new(),
             chats_rev: 0,
             visible_cache: RefCell::new(None),
+            caches: cache::Derived::default(),
             local: local::Local::default(),
             local_path: None,
             local_rev: 0,
@@ -258,6 +263,7 @@ impl Default for State {
             cache: None,
             waker: None,
             imgs: HashMap::new(),
+            fetch_asked: std::collections::HashSet::new(),
             msg_range: 0..0,
             avatars: HashMap::new(),
             ready: 0,
@@ -368,6 +374,18 @@ impl State {
             .collect()
     }
 
+    /// Chat `jid`, found through an index built once per change of the list.
+    pub fn chat(&self, jid: &str) -> Option<&Chat> {
+        let key = (self.chats_rev, self.chats.len(), self.chats.as_ptr() as usize);
+        let fresh = self.caches.chat_index.borrow().as_ref().is_some_and(|(k, _)| *k == key);
+        if !fresh {
+            let index = self.chats.iter().enumerate().map(|(i, c)| (c.jid.clone(), i)).collect();
+            *self.caches.chat_index.borrow_mut() = Some((key, Rc::new(index)));
+        }
+        let i = self.caches.chat_index.borrow().as_ref().and_then(|(_, m)| m.get(jid).copied())?;
+        self.chats.get(i).filter(|c| c.jid == jid)
+    }
+
     pub fn is_open(&self, jid: &str) -> bool {
         self.open.as_ref().is_some_and(|o| o.jid == jid)
     }
@@ -390,6 +408,7 @@ impl State {
         if let Some(c) = self.chats.iter_mut().find(|c| c.jid == jid) {
             c.unread = 0;
         }
+        self.chats_rev += 1;
         notify::clear(&jid);
         self.chat_seen(&jid, tx);
     }
@@ -417,6 +436,7 @@ impl State {
             self.msel = None;
             self.viewer = None;
             self.marks.clear();
+            self.fetch_asked.clear();
             self.peeking = peek;
             self.send(if peek { Command::Peek { jid: jid.clone() } } else { Command::Open { jid: jid.clone() } });
             if jid.ends_with("@g.us") {
@@ -432,6 +452,7 @@ impl State {
                 // A peek keeps the count; the line above the unread messages shows either way.
                 self.unread_pending = if peek { c.unread } else { std::mem::take(&mut c.unread) };
             }
+            self.chats_rev += 1;
             tx.set_title(format!("{} · Keely", format::name(&name, self.sensor)));
             if !peek {
                 notify::clear(&jid);
@@ -550,8 +571,25 @@ impl State {
         }
     }
 
+    /// Photos in view that aren't on disk yet are asked for, each once: the rest of the chat
+    /// downloads nothing until it's scrolled to.
+    fn fetch_near(&mut self) {
+        let Some(open) = &self.open else { return };
+        let n = self.messages.len();
+        let end = if self.msg_range.is_empty() { n } else { (self.msg_range.end + 8).min(n) };
+        let start = if self.msg_range.is_empty() { n.saturating_sub(12) } else { self.msg_range.start.saturating_sub(8).min(end) };
+        for m in &self.messages[start..end] {
+            if m.is_media() && m.file.is_empty() && self.fetch_asked.insert(m.id.clone())
+                && let Some(b) = &self.bridge
+            {
+                b.send(Command::Fetch { jid: open.jid.clone(), id: m.id.clone() });
+            }
+        }
+    }
+
     /// Loads the photos the open chat shows that aren't loaded yet.
     fn sync_images(&mut self) {
+        self.fetch_near();
         let Some(cache) = &self.cache else { return };
         if let Some(v) = &mut self.viewer
             && v.image.is_none()
@@ -880,7 +918,7 @@ impl State {
             self.notify("No previous chat", tx);
             return;
         };
-        let name = self.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+        let name = self.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
         let insert = self.mode == Mode::Insert;
         self.open_chat(jid, name, insert, tx);
     }
@@ -1130,7 +1168,7 @@ impl State {
                 // Notify unless the chat is in front of you; a revoked or empty message says nothing.
                 let elsewhere = !self.focused || !self.is_open(&jid) || self.peeking;
                 if new && elsewhere && msg.kind != "revoked" && self.local.rings(&jid, mention, &msg.text, organize::hour()) {
-                    notify::post(self.chats.iter().find(|c| c.jid == jid), &jid, &msg, self.sensor);
+                    notify::post(self.chat(&jid), &jid, &msg, self.sensor);
                 }
                 if new && elsewhere && mention {
                     self.mentioned(&jid, tx);
@@ -1855,7 +1893,7 @@ mod tests {
             assert!(s.hits.is_empty(), "results for another text were shown");
             s.apply(Event::Found { query: "invoice".into(), items: vec![Hit { jid: ana.into(), name: "Ana".into(), msg: msg("old", 50) }] }, tx);
             // No chat is named "invoice": the list is the contact, then the message.
-            assert_eq!(s.extras(), [find::Extra::Contact(0), find::Extra::Hit(0)]);
+            assert_eq!(&s.extras()[..], &[find::Extra::Contact(0), find::Extra::Hit(0)]);
             assert_eq!(s.list_len(), 2);
         });
         rt.frame(1.0 / 60.0);
@@ -2076,6 +2114,22 @@ mod tests {
     }
 
     #[test]
+    fn only_photos_near_the_view_are_downloaded() {
+        let mut rt = vim_app();
+        rt.update(|s, _| {
+            s.messages = (0..100).map(|i| Msg { id: format!("p{i}"), kind: "image".into(), ts: i, ..Default::default() }).collect();
+            s.msg_range = 90..100;
+            s.fetch_asked.clear();
+            s.sync_images();
+            let asked: std::collections::BTreeSet<usize> = s.fetch_asked.iter().map(|id| id[1..].parse().unwrap()).collect();
+            assert_eq!((asked.first(), asked.last()), (Some(&82), Some(&99)), "only those around the view");
+            // Each once, however often the view moves over it.
+            s.sync_images();
+            assert_eq!(s.fetch_asked.len(), 18);
+        });
+    }
+
+    #[test]
     fn a_long_message_opens_at_its_end() {
         let mut rt = app();
         rt.frame(1.0 / 60.0);
@@ -2215,4 +2269,94 @@ fn main() {
         start_bridge(handle.clone());
     })
     .run();
+}
+
+#[cfg(test)]
+mod bench {
+    //! Time what a busy account costs: `cargo test --release bench -- --ignored --nocapture`.
+    use super::*;
+    use std::time::Instant;
+
+    fn busy() -> rune::Runtime<State> {
+        let mut rt = rune::Runtime::new(State { conn: Conn::Ready, linked: true, ..State::default() }, ui::view, (1400.0, 900.0), rune::Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            let t = organize::now();
+            s.chats = (0..3000).map(|i| Chat {
+                jid: if i % 5 == 0 { format!("1203630{i:08}@g.us") } else { format!("6281{i:08}@s.whatsapp.net") },
+                name: format!("Contact {i}"), last_ts: t - i * 60, last_text: "a last message long enough to be cut off in the list?".into(),
+                unread: (i % 7 == 0) as u32, needs_reply: i % 3 == 0, ..Default::default()
+            }).collect();
+            s.chats_rev += 1;
+            s.contacts = (0..6000).map(|i| Member { jid: format!("6289{i:08}@s.whatsapp.net"), name: format!("Person {i}") }).collect();
+            for i in 0..200 {
+                s.local.snooze(&format!("6281{:08}@s.whatsapp.net", i * 3 + 1), t + i * 600);
+                s.local.toggle_mute(&format!("1203630{:08}@g.us", i * 5));
+            }
+            s.local.saved = (0..300).map(|i| local::Saved { jid: "x".into(), id: format!("s{i}"), line: "kept".into(), remind: (i % 2 == 0).then_some(t + i * 60), ..Default::default() }).collect();
+            s.local_rev += 1;
+            s.open_chat("628100000001@s.whatsapp.net".into(), "Contact 1".into(), false, tx);
+            s.messages = (0..500).map(|i| Msg { id: format!("m{i}"), ts: t - (500 - i) * 90, from_me: i % 3 == 0, status: 3,
+                text: format!("message {i} with *bold* and a link https://a.id/{i} and enough text to wrap onto the next line"),
+                reactions: if i % 10 == 0 { vec![bridge::Reaction { emoji: "👍".into(), n: 2, mine: false }] } else { Vec::new() }, ..Default::default() }).collect();
+            s.normal(Pane::Chat, tx);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    fn time(label: &str, n: usize, mut step: impl FnMut()) {
+        let at = Instant::now();
+        for _ in 0..n {
+            step();
+        }
+        println!("{label:<34} {:>8.2} ms each", at.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_a_busy_account() {
+        let mut rt = busy();
+        let key = |c: &str| rune::KeyEvent { key: rune::Key::Text(c.into()), mods: rune::Mods::NONE };
+        time("idle frame", 120, || { rt.frame(1.0 / 60.0); });
+        time("j in the chat", 60, || {
+            rt.update(|s, tx| { keys::capture(s, &key("k"), tx); });
+            rt.frame(1.0 / 60.0);
+        });
+        rt.update(|s, tx| s.normal(Pane::List, tx));
+        rt.update(|s, _| s.pane = Pane::List);
+        time("j in the chat list", 60, || {
+            rt.update(|s, tx| { keys::capture(s, &key("j"), tx); });
+            rt.frame(1.0 / 60.0);
+        });
+        rt.update(|s, tx| s.insert_search(tx));
+        let hits: Vec<Hit> = (0..60).map(|i| Hit { jid: format!("6281{i:08}@s.whatsapp.net"), name: format!("Contact {i}"), msg: Msg { id: format!("h{i}"), ts: i, text: "per".into(), ..Default::default() } }).collect();
+        let mut q = String::from("pe");
+        time("type in the search (with results)", 40, || {
+            q.push('r');
+            q.truncate(5);
+            let (q2, hits) = (q.clone(), hits.clone());
+            rt.update(move |s, tx| {
+                s.search.replace_text(q2.clone());
+                s.search_changed(tx);
+                s.scene_hits(&q2, hits);
+            });
+            rt.frame(1.0 / 60.0);
+        });
+        time("Down in the search results", 40, || {
+            rt.update(|s, _| s.cursor = (s.cursor + 1) % s.list_len().max(1));
+            rt.frame(1.0 / 60.0);
+        });
+        rt.update(|s, _| { s.search.clear(); s.shelf = Some(shelf::Shelf::Reminders); });
+        time("j in the reminders", 40, || {
+            rt.update(|s, tx| { keys::capture(s, &key("j"), tx); });
+            rt.frame(1.0 / 60.0);
+        });
+        rt.update(|s, tx| { s.close_shelf(); s.close_chat(tx); s.pane = Pane::Chat; });
+        time("j in the overview", 40, || {
+            rt.update(|s, tx| { keys::capture(s, &key("j"), tx); });
+            rt.frame(1.0 / 60.0);
+        });
+    }
 }

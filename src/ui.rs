@@ -68,7 +68,7 @@ pub fn avatar_pic(pic: Option<&rune::Image>, seed: &str, name: &str, size: f32, 
 
 /// The picture of chat `jid`, if it has one loaded.
 pub fn chat_pic<'a>(s: &'a State, jid: &str) -> Option<&'a rune::Image> {
-    let c = s.chats.iter().find(|c| c.jid == jid)?;
+    let c = s.chat(&jid)?;
     s.avatars.get(&c.avatar)
 }
 
@@ -537,11 +537,11 @@ fn filters(s: &State, p: &Pal) -> El {
     if s.themes.open || s.shelf.is_some() || s.sched_view || s.archived_view || !s.search.text.is_empty() || s.chats.is_empty() {
         return el();
     }
-    let now = crate::organize::now();
+    let counts = filter_counts(s);
     let mut chips = row().key("filters").role("tablist").label("Filter chats").w_full().px(12.0).pb(10.0).gap(6.0).center_y();
-    for f in crate::local::Filter::ALL {
+    for (k, f) in crate::local::Filter::ALL.into_iter().enumerate() {
         let on = s.filter == f;
-        let n = if f == crate::local::Filter::All { 0 } else { s.local.count(f, &s.chats, now) };
+        let n = if f == crate::local::Filter::All { 0 } else { counts[k] };
         let fg = if on { p.accent } else { p.muted };
         let mut chip = row().key(format!("filter/{}", f.label())).role("tab").label(f.label()).h(26.0).px(10.0).gap(5.0).center_y().radius(13.0)
             .fill(if on { p.selected } else { p.field })
@@ -552,6 +552,20 @@ fn filters(s: &State, p: &Pal) -> El {
         chips = chips.child(if on { chip } else { chip.hover_fill(p.hover) }.on_press(move |s: &mut State| s.set_filter(f)));
     }
     chips
+}
+
+/// How many chats each filter shows, counted once per change or minute.
+fn filter_counts(s: &State) -> [usize; 5] {
+    let now = crate::organize::now();
+    let key = (s.chats_rev, s.local_rev, now / 60);
+    if let Some((k, v)) = s.caches.filter_counts.get()
+        && k == key
+    {
+        return v;
+    }
+    let v = crate::local::Filter::ALL.map(|f| s.local.count(f, &s.chats, now));
+    s.caches.filter_counts.set(Some((key, v)));
+    v
 }
 
 pub fn is_group(jid: &str) -> bool {
@@ -663,7 +677,7 @@ fn chat_row(c: &Chat, pos: usize, selected: bool, cursor: bool, typing: Option<&
                     move |s: &mut State, press, tx: &mut Tx| crate::menus::chat(s, jid.clone(), pos, press, tx)
                 })
                 .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let name = s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+                    let name = s.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
                     s.cursor = pos;
                     s.open_chat(jid.clone(), name, true, tx);
                 });

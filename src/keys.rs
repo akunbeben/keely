@@ -733,7 +733,7 @@ fn normal(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sched_view && !chat_pane && op.is_none_or(|o| o == 'd')
         && let Some((id, jid)) = s.scheduled.get(s.sched_cursor).map(|m| (m.id.clone(), m.jid.clone()))
     {
-        let ask = |what| Ask { what, name: s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default(), jid: jid.clone(), id: id.clone(), in_chat: false, more: Vec::new() };
+        let ask = |what| Ask { what, name: s.chat(&jid).map(|c| c.name.clone()).unwrap_or_default(), jid: jid.clone(), id: id.clone(), in_chat: false, more: Vec::new() };
         let handled = match (op, c) {
             (None, 'e') => Some(s.sched_edit(&id, tx)),
             (None, 's') => Some(s.ask(ask(What::SendNow), tx)),

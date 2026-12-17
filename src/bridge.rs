@@ -284,6 +284,8 @@ pub enum Command {
     Members { jid: String },
     SendFile { jid: String, path: String, text: String, reply: String, mentions: Vec<Member> },
     Download { jid: String, id: String },
+    /// Downloads a photo or sticker that came into view, once; one that failed stays failed.
+    Fetch { jid: String, id: String },
     Edit { jid: String, id: String, text: String, mentions: Vec<Member> },
     /// Puts emoji `text` under message `id`. The one already given takes it back.
     React { jid: String, id: String, text: String },

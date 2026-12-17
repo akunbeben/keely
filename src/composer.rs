@@ -157,7 +157,7 @@ impl State {
             return Ok(next);
         }
         if !next.is_empty() {
-            let name = match self.chats.iter().find(|c| c.jid == req.jid) {
+            let name = match self.chat(&req.jid) {
                 Some(c) => format::name(&c.name, self.sensor),
                 None => format::name(&format!("+{}", req.jid.split('@').next().unwrap_or_default()), self.sensor),
             };

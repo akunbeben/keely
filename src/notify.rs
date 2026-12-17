@@ -23,7 +23,7 @@ pub fn install(handle: AppHandle<State>) {
             }
             None => {
                 rune_notify::bring_to_front();
-                let name = s.chats.iter().find(|c| c.jid == jid).map(|c| c.name.clone()).unwrap_or_default();
+                let name = s.chat(&jid).map(|c| c.name.clone()).unwrap_or_default();
                 s.search.clear();
                 s.open_chat(jid, name, true, tx);
             }
