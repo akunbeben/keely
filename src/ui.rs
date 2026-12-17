@@ -333,6 +333,15 @@ fn sidebar(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
                     chat_row(c, pos, selected, cursor, typing, draft, s.avatars.get(&c.avatar).filter(|_| s.chat_focused(&c.jid)), sched_mark(s, &c.jid), hidden, s.sensor, s.style.is_simple(), s.asking_chat(&c.jid), marks(s, c, now), &pal)
                 },
             )
+            .on_visible_rows(|s: &mut State, range| {
+                // The pictures follow the rows in view.
+                let moved = range != s.list_range;
+                s.list_range = range;
+                if moved {
+                    s.sync_images();
+                }
+                false
+            })
             .virtual_row_heights(move |s: &State, i| i.checked_sub(chats).map_or(ROW_H, |j| crate::find::row_height(s, j)))
             .virtual_row_heights_version(crate::find::rows_version(s))
             .virtual_rows_version((s.chats_rev, s.search.text.as_str(), s.archived_view, crate::ask::code(s.ask.as_ref()), s.filter, s.local_rev, crate::find::rows_version(s)))

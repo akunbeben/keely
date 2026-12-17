@@ -33,7 +33,7 @@ pub struct Overview<'a> {
 
 impl Overview<'_> {
     /// The chat each row opens, top to bottom.
-    fn targets(&self) -> impl Iterator<Item = &str> {
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
         let chats = self.unread.iter().take(UNREAD_ROWS).chain(self.waiting.iter().take(WAITING_ROWS)).chain(self.unanswered.iter().take(WAITING_ROWS)).map(|c| c.jid.as_str());
         chats.chain(self.sched.iter().take(SCHED_ROWS).map(|m| m.jid.as_str()))
     }

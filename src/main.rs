@@ -127,6 +127,8 @@ pub struct State {
     waker: Option<rune::Waker>,
     /// Messages of the open chat in view, as the list reports them.
     pub msg_range: std::ops::Range<usize>,
+    /// Rows of the chat list in view, as the list reports them.
+    pub list_range: std::ops::Range<usize>,
     /// Photos of the open chat already asked of the bridge, by message id.
     fetch_asked: std::collections::HashSet<String>,
     /// Photos of the open chat, by file path.
@@ -265,6 +267,7 @@ impl Default for State {
             imgs: HashMap::new(),
             fetch_asked: std::collections::HashSet::new(),
             msg_range: 0..0,
+            list_range: 0..0,
             avatars: HashMap::new(),
             ready: 0,
             open: None,
@@ -324,6 +327,12 @@ impl Default for State {
 }
 
 const TOAST_FOR: Duration = Duration::from_secs(4);
+/// Chat pictures decoded beyond what's on screen, so scrolling back shows them at once.
+const AVATARS_KEPT: usize = 64;
+/// Rows of the chat list above and below the view whose pictures are decoded ahead.
+const AVATAR_MARGIN: usize = 12;
+/// Decoded photos kept before those far from view are let go.
+const PHOTOS_KEPT: usize = 24;
 /// How long "typing…" stays without a fresh composing event; WhatsApp resends it while typing.
 const TYPING_FOR: Duration = Duration::from_secs(15);
 
@@ -437,6 +446,8 @@ impl State {
             self.viewer = None;
             self.marks.clear();
             self.fetch_asked.clear();
+            // A voice message of the chat left stops, and its decoded sound goes.
+            self.voice = None;
             self.peeking = peek;
             self.send(if peek { Command::Peek { jid: jid.clone() } } else { Command::Open { jid: jid.clone() } });
             if jid.ends_with("@g.us") {
@@ -571,6 +582,27 @@ impl State {
         }
     }
 
+    /// The chat pictures something on screen may show: the rows of the chat list in view and
+    /// near it, the open chat, and the chats the overview, a search or a side list names.
+    fn wanted_avatars(&self) -> std::collections::HashSet<String> {
+        let visible = self.visible();
+        let end = (self.list_range.end + AVATAR_MARGIN).min(visible.len()).max(AVATAR_MARGIN.min(visible.len()));
+        let start = self.list_range.start.saturating_sub(AVATAR_MARGIN).min(end);
+        let mut jids: Vec<&str> = visible[start..end].iter().map(|&i| self.chats[i].jid.as_str()).collect();
+        jids.extend(self.open.as_ref().map(|o| o.jid.as_str()));
+        if self.open.is_none() {
+            let ov = self.overview();
+            jids.extend(ov.targets().map(|j| self.chat(j).map_or("", |c| c.jid.as_str())));
+        }
+        jids.extend(self.hits.iter().map(|h| h.jid.as_str()));
+        jids.extend(self.scheduled.iter().map(|m| m.jid.as_str()));
+        if self.shelf.is_some() {
+            jids.extend(self.local.saved.iter().map(|m| m.jid.as_str()));
+            jids.extend(self.local.snoozed.keys().map(String::as_str));
+        }
+        jids.into_iter().filter_map(|j| self.chat(j)).filter(|c| !c.avatar.is_empty()).map(|c| c.avatar.clone()).collect()
+    }
+
     /// Photos in view that aren't on disk yet are asked for, each once: the rest of the chat
     /// downloads nothing until it's scrolled to.
     fn fetch_near(&mut self) {
@@ -597,14 +629,16 @@ impl State {
         {
             v.image = Some(cache.file(path, 2400.0, 2.0));
         }
-        for c in &self.chats {
-            if !c.avatar.is_empty() && !self.avatars.contains_key(&c.avatar) {
-                self.avatars.insert(c.avatar.clone(), cache.file_scaled(&c.avatar, 48.0, 2.0));
+        // Only the pictures something on screen may show are decoded: a long chat list costs
+        // what its visible rows do.
+        let wanted = self.wanted_avatars();
+        for path in &wanted {
+            if !self.avatars.contains_key(path) {
+                self.avatars.insert(path.clone(), cache.file_scaled(path, 48.0, 2.0));
             }
         }
-        if self.avatars.len() > self.chats.len() + 32 {
-            let live: std::collections::HashSet<&str> = self.chats.iter().map(|c| c.avatar.as_str()).collect();
-            self.avatars.retain(|k, _| live.contains(k.as_str()));
+        if self.avatars.len() > wanted.len() + AVATARS_KEPT {
+            self.avatars.retain(|k, _| wanted.contains(k));
         }
         // Photos near the visible messages are decoded; the rest wait until scrolled to.
         // Before the list reports its range, take the newest ones.
@@ -616,12 +650,12 @@ impl State {
             let end = (self.msg_range.end + 8).min(n);
             self.msg_range.start.saturating_sub(8).min(end)..end
         };
-        // Keep few decoded photos: those near view, and the recent ones of chats left lately.
-        if self.imgs.len() > 48 {
+        // Keep few decoded photos: those near view, and the newest of chats left lately.
+        if self.imgs.len() > PHOTOS_KEPT {
             let live: std::collections::HashSet<&str> = self.messages[near.clone()]
                 .iter()
                 .filter_map(Msg::image_path)
-                .chain(self.msg_cache.paths().take(24))
+                .chain(self.msg_cache.paths().take(PHOTOS_KEPT / 3))
                 .collect();
             self.imgs.retain(|k, _| live.contains(k.as_str()));
         }
@@ -2114,6 +2148,21 @@ mod tests {
     }
 
     #[test]
+    fn only_pictures_near_the_view_are_decoded() {
+        let mut rt = vim_app();
+        rt.update(|s, _| {
+            s.chats = (0..3000).map(|i| Chat { jid: format!("{i}@s.whatsapp.net"), avatar: format!("/a/{i}.jpg"), ..Default::default() }).collect();
+            s.chats_rev += 1;
+            s.open = Some(Open { jid: "2999@s.whatsapp.net".into(), name: String::new() });
+            s.list_range = 100..115;
+            let wanted = s.wanted_avatars();
+            assert!(wanted.contains("/a/100.jpg") && wanted.contains("/a/2999.jpg"), "the rows in view and the open chat");
+            assert!(wanted.len() <= 15 + 2 * AVATAR_MARGIN + 1, "{} pictures for 15 rows", wanted.len());
+            assert!(!wanted.contains("/a/0.jpg"));
+        });
+    }
+
+    #[test]
     fn only_photos_near_the_view_are_downloaded() {
         let mut rt = vim_app();
         rt.update(|s, _| {
@@ -2251,7 +2300,10 @@ fn main() {
         min_size: Some((760.0, 520.0)),
         ..AppSpec::new("Keely", (1080.0, 720.0), State::default, ui::view)
     };
+    // A chat rarely animates: two drawables instead of three save a full-window buffer (about
+    // 40 MB on a large Retina window).
     let app = App::new(spec)
+        .frame_latency(1)
         .titlebar(Titlebar::new(ui::BAR))
         .on_key_capture(keys::capture)
         .on_focus(|s: &mut State, on, _| s.set_focused(on));
