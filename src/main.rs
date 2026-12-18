@@ -1068,6 +1068,12 @@ impl State {
             return;
         }
         if text.is_empty() {
+            // A double Enter sends the waiting message now.
+            let sent_at = |at: &Instant| *at - organize::UNDO_FOR;
+            let double = self.held.as_ref().is_some_and(|(h, at)| h.jid == open.jid && sent_at(at).elapsed() < organize::DOUBLE_ENTER);
+            if double && self.editing.is_none() {
+                self.flush_held(tx);
+            }
             return;
         }
         if !matches!(self.conn, Conn::Ready) {
@@ -2046,7 +2052,16 @@ mod tests {
             s.draft.replace_text("lagi");
             s.send_draft(tx);
             assert_eq!(s.held.as_ref().map(|(h, _)| h.text.as_str()), Some("lagi"));
-            s.flush_held(tx);
+            // A late second Enter does nothing; a double Enter sends it now.
+            if let Some((_, at)) = s.held.as_mut() {
+                *at -= organize::DOUBLE_ENTER;
+            }
+            s.send_draft(tx);
+            assert!(s.held.is_some());
+            s.draft.replace_text("lagi");
+            s.send_draft(tx);
+            s.send_draft(tx);
+            assert!(s.held.is_none() && s.local.outbox.is_empty());
             // Turned off, a message goes at once.
             s.draft.replace_text("/undo off");
             s.send_draft(tx);

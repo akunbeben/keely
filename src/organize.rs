@@ -10,6 +10,8 @@ use crate::{Pane, State, format};
 
 /// How long a sent message waits, so it can be taken back.
 pub const UNDO_FOR: Duration = Duration::from_secs(5);
+/// A second Enter this soon after sending sends the waiting message at once.
+pub const DOUBLE_ENTER: Duration = Duration::from_millis(400);
 /// How often the bar of a held message redraws while it runs down.
 const HELD_FRAME: Duration = Duration::from_millis(33);
 
