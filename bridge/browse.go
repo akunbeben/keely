@@ -37,6 +37,7 @@ func (b *Bridge) sendOlder(chat, before string) {
 		msgs, more = []Msg{}, false
 	}
 	b.emit(map[string]any{"t": "older", "jid": chat, "messages": msgs, "more": more})
+	b.queueFaces(chat, msgs)
 }
 
 // sendAround sends the messages around message `id` of a chat, which the app then shows in place
@@ -57,6 +58,7 @@ func (b *Bridge) sendAround(chat, id string) {
 	msgs := append(append(before, *m), after...)
 	// newer: the chat goes on past these, so the app isn't at its end.
 	b.emit(map[string]any{"t": "around", "jid": chat, "id": id, "messages": msgs, "newer": newer})
+	b.queueFaces(chat, msgs)
 }
 
 // hit is a message a search found, with the chat it is in.

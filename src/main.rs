@@ -148,6 +148,8 @@ pub struct State {
     pub imgs: HashMap<String, Image>,
     /// Chat pictures, by file path.
     pub avatars: HashMap<String, Image>,
+    /// The picture file of each person who writes in a group, by JID.
+    pub faces: HashMap<String, String>,
     ready: usize,
     pub open: Option<Open>,
     pub messages: Vec<Msg>,
@@ -288,6 +290,7 @@ impl Default for State {
             download_since: None,
             was_moving: false,
             avatars: HashMap::new(),
+            faces: HashMap::new(),
             ready: 0,
             open: None,
             messages: Vec::new(),
@@ -619,17 +622,28 @@ impl State {
             jids.extend(self.local.saved.iter().map(|m| m.jid.as_str()));
             jids.extend(self.local.snoozed.keys().map(String::as_str));
         }
-        jids.into_iter().filter_map(|j| self.chat(j)).filter(|c| !c.avatar.is_empty()).map(|c| c.avatar.clone()).collect()
+        let mut paths: std::collections::HashSet<String> =
+            jids.into_iter().filter_map(|j| self.chat(j)).filter(|c| !c.avatar.is_empty()).map(|c| c.avatar.clone()).collect();
+        // In a group, the pictures of the people who wrote the messages in view.
+        if self.open.as_ref().is_some_and(|o| ui::is_group(&o.jid)) {
+            paths.extend(self.messages[self.msgs_near()].iter().filter_map(|m| self.faces.get(&m.sender)).cloned());
+        }
+        paths
+    }
+
+    /// The messages in view and a few around them; before the list reports its range, the newest.
+    fn msgs_near(&self) -> std::ops::Range<usize> {
+        let n = self.messages.len();
+        let end = if self.msg_range.is_empty() { n } else { (self.msg_range.end + 8).min(n) };
+        let start = if self.msg_range.is_empty() { n.saturating_sub(12) } else { self.msg_range.start.saturating_sub(8).min(end) };
+        start..end
     }
 
     /// Photos in view that aren't on disk yet are asked for, each once: the rest of the chat
     /// downloads nothing until it's scrolled to.
     fn fetch_near(&mut self) {
         let Some(open) = &self.open else { return };
-        let n = self.messages.len();
-        let end = if self.msg_range.is_empty() { n } else { (self.msg_range.end + 8).min(n) };
-        let start = if self.msg_range.is_empty() { n.saturating_sub(12) } else { self.msg_range.start.saturating_sub(8).min(end) };
-        for m in &self.messages[start..end] {
+        for m in &self.messages[self.msgs_near()] {
             if m.is_media() && m.file.is_empty() && self.fetch_asked.insert(m.id.clone())
                 && let Some(b) = &self.bridge
             {
@@ -1310,6 +1324,15 @@ impl State {
             }
             Event::Members { jid, members } => {
                 self.members.insert(jid, members);
+            }
+            Event::Faces { items } => {
+                for (jid, path) in items {
+                    if path.is_empty() {
+                        self.faces.remove(&jid);
+                    } else {
+                        self.faces.insert(jid, path);
+                    }
+                }
             }
             Event::Deleted { jid, id } => {
                 if let Some(msgs) = self.msg_cache.get_mut(&jid) {
@@ -2242,6 +2265,20 @@ mod tests {
             assert!(wanted.contains("/a/100.jpg") && wanted.contains("/a/2999.jpg"), "the rows in view and the open chat");
             assert!(wanted.len() <= 15 + 2 * AVATAR_MARGIN + 1, "{} pictures for 15 rows", wanted.len());
             assert!(!wanted.contains("/a/0.jpg"));
+        });
+    }
+
+    #[test]
+    fn a_group_shows_the_faces_of_who_wrote() {
+        let mut rt = vim_app();
+        rt.update(|s, tx| {
+            s.open = Some(Open { jid: "g@g.us".into(), name: String::new() });
+            s.messages = vec![Msg { id: "m1".into(), sender: "1@lid".into(), ..Default::default() }];
+            s.apply(Event::Faces { items: [("1@lid".to_string(), "/f/1.jpg".to_string())].into() }, tx);
+            assert!(s.wanted_avatars().contains("/f/1.jpg"));
+            // A removed picture is forgotten.
+            s.apply(Event::Faces { items: [("1@lid".to_string(), String::new())].into() }, tx);
+            assert!(!s.wanted_avatars().contains("/f/1.jpg") && s.faces.is_empty());
         });
     }
 

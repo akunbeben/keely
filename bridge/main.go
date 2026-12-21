@@ -345,6 +345,12 @@ func (b *Bridge) setFocused(on bool) {
 	b.mu.Unlock()
 }
 
+func (b *Bridge) isOpen(chat string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.open == chat
+}
+
 // active is the chat the user is looking at now: open, with the window focused.
 func (b *Bridge) active() string {
 	b.mu.Lock()

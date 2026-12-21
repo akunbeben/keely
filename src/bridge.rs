@@ -278,6 +278,8 @@ pub enum Event {
     Gallery { jid: String, part: String, items: Vec<Msg> },
     Deleted { jid: String, id: String },
     Members { jid: String, members: Vec<Member> },
+    /// Pictures of people who write in groups, by JID. An empty path: the picture was removed.
+    Faces { items: std::collections::HashMap<String, String> },
     Scheduled { items: Vec<Scheduled> },
     /// What `Command::ThemeSearch` with this text found.
     ThemeResults { query: String, items: Vec<crate::themes::Found> },

@@ -98,6 +98,13 @@ var migrations = []string{
 		rts INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (rchat, rmsg, who)
 	)`,
+	// The pictures of people who write in groups, apart from the chats they may have.
+	`CREATE TABLE IF NOT EXISTS faces (
+		jid TEXT PRIMARY KEY,
+		file TEXT NOT NULL DEFAULT '',
+		pic_id TEXT NOT NULL DEFAULT '',
+		at INTEGER NOT NULL DEFAULT 0
+	)`,
 }
 
 func openStore(ctx context.Context, db *sql.DB) (*Store, error) {
@@ -599,6 +606,19 @@ func (s *Store) SetAvatar(ctx context.Context, chat, file, id string, at int64) 
 func (s *Store) Avatar(ctx context.Context, chat string) (file, id string) {
 	_ = s.db.QueryRowContext(ctx, `SELECT avatar, avatar_id FROM chats WHERE jid = ?`, chat).Scan(&file, &id)
 	return
+}
+
+// Face returns a person's picture file, its ID and when it was last checked.
+func (s *Store) Face(ctx context.Context, jid string) (file, id string, at int64) {
+	_ = s.db.QueryRowContext(ctx, `SELECT file, pic_id, at FROM faces WHERE jid = ?`, jid).Scan(&file, &id, &at)
+	return
+}
+
+// SetFace records a person's picture check: the file and picture ID ("" for none).
+func (s *Store) SetFace(ctx context.Context, jid, file, id string, at int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO faces (jid, file, pic_id, at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (jid) DO UPDATE SET file = excluded.file, pic_id = excluded.pic_id, at = excluded.at`, jid, file, id, at)
+	return err
 }
 
 func (s *Store) Meta(ctx context.Context, k string) string {

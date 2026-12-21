@@ -236,3 +236,28 @@ func TestGalleryListsEachPart(t *testing.T) {
 		t.Error("mentions me")
 	}
 }
+
+// A group member's picture is kept apart from chats, and a new check replaces the old one.
+func TestFacesAreKeptPerPerson(t *testing.T) {
+	ctx := context.Background()
+	db, err := openDB(filepath.Join(t.TempDir(), "chats.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := openStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file, id, at := st.Face(ctx, "1@lid"); file != "" || id != "" || at != 0 {
+		t.Fatalf("unknown face: %q %q %d", file, id, at)
+	}
+	if err := st.SetFace(ctx, "1@lid", "/a.jpg", "p1", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetFace(ctx, "1@lid", "/b.jpg", "p2", 20); err != nil {
+		t.Fatal(err)
+	}
+	if file, id, at := st.Face(ctx, "1@lid"); file != "/b.jpg" || id != "p2" || at != 20 {
+		t.Fatalf("face: %q %q %d", file, id, at)
+	}
+}

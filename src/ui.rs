@@ -1189,6 +1189,7 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     // In a group, the last message of someone's run carries their picture; the others keep its room.
     let group = s.open.as_ref().is_some_and(|o| is_group(&o.jid));
     let sender_pic = (group && !m.from_me && !m.sender.is_empty()).then(|| !s.messages.get(i + 1).is_some_and(|n| runs(m, n)));
+    let face = s.faces.get(&m.sender).and_then(|path| s.avatars.get(path));
     let selected = s.mode == Mode::Normal && s.pane == Pane::Chat && s.msel == Some(i);
     let photo = m.image_path().and_then(|path| s.imgs.get(path)).map(|img| (img, img.is_ready()));
     // The selected message shows, so the keyboard can read through a blurred chat.
@@ -1200,7 +1201,7 @@ fn message_row(s: &State, i: usize, p: &Pal) -> El {
     let fetching = s.downloading.contains(&m.id);
     let waits = fetching || s.pends(m, crate::organize::now());
     let stir = Stir { flash: (s.flash_of(&m.id) * 100.0) as u8, wait: if waits { (s.wait_pulse(0.35) * 100.0) as u8 } else { 100 }, fetching };
-    row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, asking.is_some(), voice, kept, stir, p));
+    row_el = row_el.child(bubble(m, i, joined, selected, photo, contact, hidden, s.sensor, s.style.is_simple(), sender_pic, face, asking.is_some(), voice, kept, stir, p));
     // The question about this message sits right under it, on its side.
     if let Some(a) = asking {
         let answers = crate::ask::buttons(a, !s.style.is_simple(), p);
@@ -1268,11 +1269,12 @@ pub fn peek(s: &mut State, key: &str, on: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), stir: Stir, p: &Pal) -> El {
+fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, face: Option<&rune::Image>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), stir: Stir, p: &Pal) -> El {
     let ready = photo.is_some_and(|(_, r)| r);
+    let face_ready = face.is_some_and(|f| f.is_ready());
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, asking, voice, kept, stir))),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, face_ready, asking, voice, kept, stir))),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
             // A flash lights the bubble, then fades back.
@@ -1314,7 +1316,10 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                         let w = PHOTO_W.min(iw.max(180.0));
                         (w, (w * ih / iw).clamp(110.0, 380.0))
                     };
-                    let mut pic = el().key(format!("pic/{}", m.id)).size(w, h).radius(if sticker { 0.0 } else { 7.0 }).cursor(rune::Cursor::Pointer);
+                    // A photo shrinks with a narrow window, keeping its shape.
+                    let pic = el().key(format!("pic/{}", m.id));
+                    let pic = if sticker { pic.size(w, h) } else { pic.max_w(w).max_h(h).aspect_fit(w / h) };
+                    let mut pic = pic.radius(if sticker { 0.0 } else { 7.0 }).cursor(rune::Cursor::Pointer);
                     pic = match photo {
                         Some((img, true)) => pic.pixels_fit(img.pixels(), if sticker { SurfaceFit::Fit } else { SurfaceFit::Fill }),
                         _ if sticker => pic,
@@ -1335,7 +1340,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                         pinned_meta = false;
                     } else if m.text.is_empty() {
                         let (mt, _) = meta(m, Color::WHITE, p);
-                        b = b.fill(fill).padding(3.0).child(pic.child(
+                        b = b.w(w + 6.0).fill(fill).padding(3.0).child(pic.child(
                             el().pin(None, None, Some(6.0), Some(5.0)).child(mt.px(6.0).py(2.0).radius(8.0).fill(Color::srgba(0x00000066))),
                         ));
                         pinned_meta = false;
@@ -1348,7 +1353,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                 "video" => {
                     let (iw, ih) = if m.w > 0 && m.h > 0 { (m.w as f32, m.h as f32) } else { (16.0, 9.0) };
                     let (w, h) = (PHOTO_W, (PHOTO_W * ih / iw).clamp(110.0, 380.0));
-                    let mut pic = el().key(format!("pic/{}", m.id)).size(w, h).radius(7.0).center().cursor(rune::Cursor::Pointer)
+                    let mut pic = el().key(format!("pic/{}", m.id)).max_w(w).max_h(h).aspect_fit(w / h).radius(7.0).center().cursor(rune::Cursor::Pointer)
                         .fill(Color::srgb(0x0b0f12));
                     if let Some((img, true)) = photo {
                         pic = pic.pixels_fit(img.pixels(), SurfaceFit::Fill);
@@ -1363,7 +1368,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                         .on_press(move |s: &mut State, tx: &mut Tx| s.view_file(idx, tx));
                     if m.text.is_empty() {
                         let (mt, _) = meta(m, Color::WHITE, p);
-                        b = b.fill(fill).padding(3.0).child(pic.child(
+                        b = b.w(w + 6.0).fill(fill).padding(3.0).child(pic.child(
                             el().pin(None, None, Some(6.0), Some(5.0)).child(mt.px(6.0).py(2.0).radius(8.0).fill(Color::srgba(0x00000066))),
                         ));
                         pinned_meta = false;
@@ -1476,7 +1481,7 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
             let line = row().w_full().pt(if joined { 2.0 } else { 8.0 }).gap(8.0).items_end();
             let line = match sender_pic {
                 Some(true) => {
-                    let pic = avatar_el(&m.sender, &format::name(&m.sender_name, sensor), SENDER_W - 8.0, p.dark);
+                    let pic = avatar_pic(face, &m.sender, &format::name(&m.sender_name, sensor), SENDER_W - 8.0, p.dark);
                     line.child(if hidden { pic.blur(5.0) } else { pic })
                 }
                 Some(false) => line.child(el().w(SENDER_W - 8.0)),

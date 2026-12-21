@@ -419,6 +419,16 @@ fn group(s: &mut State) {
     s.messages[4].quote_from_me = true;
     s.typing.insert(s.open.as_ref().unwrap().jid.clone(), ("Grace".into(), std::time::Instant::now() + std::time::Duration::from_secs(3600)));
     s.pane = crate::Pane::Chat;
+    // With a sample picture: people's faces beside their messages, and photos in a narrow window.
+    if let Ok(img) = std::env::var("KEELY_SCENE_IMG") {
+        for i in [0, 2] {
+            s.faces.insert(s.messages[i].sender.clone(), img.clone());
+        }
+        let grace = s.messages[2].clone();
+        let photo = |id: &str, text: &str| Msg { id: id.into(), kind: "image".into(), w: 1600, h: 900, file: img.clone(), text: text.into(), ..grace.clone() };
+        s.messages.insert(3, photo("g2b", "the dashboard after the deploy"));
+        s.messages.insert(3, photo("g2a", ""));
+    }
 }
 
 /// A heavy account: many chats and a long chat with photos, for measuring.

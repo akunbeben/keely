@@ -135,6 +135,7 @@ func (b *Bridge) sendHistory(chat string) (string, []Msg) {
 		return chat, nil
 	}
 	b.emit(map[string]any{"t": "history", "jid": chat, "messages": msgs})
+	b.queueFaces(chat, msgs)
 	return chat, msgs
 }
 
@@ -464,6 +465,9 @@ func (b *Bridge) onMessage(e *events.Message, history bool) bool {
 		// "mention": it calls for the user by name, which rings even in a muted chat.
 		b.emit(map[string]any{"t": "msg", "jid": r.Chat, "msg": &r.Msg, "new": !r.Msg.FromMe, "mention": core.MentionsMe(r.Msg, r.Chat, b.account())})
 		b.markDirty()
+		if b.isOpen(r.Chat) {
+			b.queueFaces(r.Chat, []Msg{r.Msg})
+		}
 		if cli := b.client(); r.Read && cli != nil {
 			go cli.MarkRead(b.ctx, []types.MessageID{r.Msg.ID}, time.Now(), e.Info.Chat, e.Info.Sender)
 		}

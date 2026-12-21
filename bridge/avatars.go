@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -43,62 +45,107 @@ func (b *Bridge) queueAvatar(chat string) {
 	}
 }
 
+// A queued person's picture, apart from a chat's: "face:" and their JID.
+const facePrefix = "face:"
+
+// queueFaces sends the pictures already known for the people who wrote `msgs` in a group,
+// and asks the worker to check the stale ones.
+func (b *Bridge) queueFaces(chat string, msgs []Msg) {
+	if !strings.HasSuffix(chat, "@"+types.GroupServer) {
+		return
+	}
+	stale := time.Now().Add(-avatarFresh).Unix()
+	known := map[string]string{}
+	for _, m := range msgs {
+		if m.FromMe || m.Sender == "" {
+			continue
+		}
+		if _, seen := known[m.Sender]; seen {
+			continue
+		}
+		file, _, at := b.store.Face(b.ctx, m.Sender)
+		known[m.Sender] = file
+		if at < stale {
+			b.queueAvatar(facePrefix + m.Sender)
+		}
+	}
+	for jid, file := range known {
+		if file == "" {
+			delete(known, jid)
+		}
+	}
+	if len(known) > 0 {
+		b.emit(map[string]any{"t": "faces", "items": known})
+	}
+}
+
 // avatarLoop fetches pictures one at a time, gently, so a long chat list doesn't flood WhatsApp.
 func (b *Bridge) avatarLoop() {
-	for chat := range b.avatarQ {
+	for key := range b.avatarQ {
 		b.mu.Lock()
-		delete(b.avatarQueued, chat)
+		delete(b.avatarQueued, key)
 		b.mu.Unlock()
-		if b.fetchAvatar(chat) {
+		if jid, ok := strings.CutPrefix(key, facePrefix); ok {
+			if file, changed := b.fetchPicture(jid, "face_", b.store.Face, b.store.SetFace); changed {
+				b.emit(map[string]any{"t": "faces", "items": map[string]string{jid: file}})
+			}
+		} else if _, changed := b.fetchPicture(key, "avatar_", b.chatAvatar, b.store.SetAvatar); changed {
 			b.markDirty()
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 }
 
-// fetchAvatar checks one chat's picture and returns whether it changed.
-func (b *Bridge) fetchAvatar(chat string) bool {
+func (b *Bridge) chatAvatar(ctx context.Context, chat string) (file, id string, at int64) {
+	file, id = b.store.Avatar(ctx, chat)
+	return file, id, 0
+}
+
+// fetchPicture checks the picture of `jid` and returns its file ("" for none) and whether it
+// changed. load and save read and record the last check.
+func (b *Bridge) fetchPicture(jid string, prefix string, load func(context.Context, string) (string, string, int64),
+	save func(context.Context, string, string, string, int64) error) (string, bool) {
 	cli := b.client()
-	jid, err := types.ParseJID(chat)
+	parsed, err := types.ParseJID(jid)
 	if cli == nil || err != nil || !cli.IsLoggedIn() {
-		return false
+		return "", false
 	}
-	oldFile, oldID := b.store.Avatar(b.ctx, chat)
+	oldFile, oldID, _ := load(b.ctx, jid)
 	now := time.Now().Unix()
-	info, err := cli.GetProfilePictureInfo(b.ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true, ExistingID: oldID})
+	info, err := cli.GetProfilePictureInfo(b.ctx, parsed, &whatsmeow.GetProfilePictureParams{Preview: true, ExistingID: oldID})
 	switch {
 	case errors.Is(err, whatsmeow.ErrProfilePictureNotSet), errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized):
-		_ = b.store.SetAvatar(b.ctx, chat, "", "", now)
+		_ = save(b.ctx, jid, "", "", now)
 		if oldFile != "" {
 			_ = os.Remove(oldFile)
-			return true
+			return "", true
 		}
-		return false
+		return "", false
 	case err != nil:
-		b.log.Warnf("picture %s: %v", chat, err)
-		return false
+		b.log.Warnf("picture %s: %v", jid, err)
+		return oldFile, false
 	case info == nil:
 		// Unchanged since ExistingID.
-		_ = b.store.SetAvatar(b.ctx, chat, oldFile, oldID, now)
-		return false
+		_ = save(b.ctx, jid, oldFile, oldID, now)
+		return oldFile, false
 	}
 	resp, err := avatarHTTP.Get(info.URL)
 	if err != nil {
 		b.log.Warnf("picture download: %v", err)
-		return false
+		return oldFile, false
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil || resp.StatusCode != http.StatusOK {
-		return false
+		return oldFile, false
 	}
-	path := b.mediaPath(chat, "avatar_"+info.ID, ".jpg")
+	path := b.mediaPath(jid, prefix+info.ID, ".jpg")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return false
+		return oldFile, false
 	}
 	if oldFile != "" && oldFile != path {
 		_ = os.Remove(oldFile)
 	}
-	_ = b.store.SetAvatar(b.ctx, chat, path, info.ID, now)
-	return true
+	_ = save(b.ctx, jid, path, info.ID, now)
+	return path, true
 }
