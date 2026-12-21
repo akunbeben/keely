@@ -19,7 +19,7 @@ pub fn install(handle: AppHandle<State>) {
             // Answered from the notification: send without bringing the window up.
             Some(text) => {
                 let reply = id.unwrap_or_default();
-                s.send_cmd(Command::Send { jid, text, reply, mentions: Vec::new() });
+                s.send_cmd(Command::Send { jid, text, reply, mentions: Vec::new(), link: String::new() });
             }
             None => {
                 rune_notify::bring_to_front();

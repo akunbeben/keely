@@ -88,6 +88,14 @@ pub struct Msg {
     /// The emoji under it, the most given first.
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+    /// The link preview a text carries: the link as typed, its page's title and description.
+    /// `thumb` is its picture.
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub link_title: String,
+    #[serde(default)]
+    pub link_text: String,
 }
 
 /// An emoji under a message: how many gave it, and whether the user did.
@@ -188,6 +196,11 @@ impl Msg {
         }
     }
 
+    /// A text that carries a link preview.
+    pub fn has_link_preview(&self) -> bool {
+        self.kind.is_empty() && !self.link.is_empty() && !(self.link_title.is_empty() && self.link_text.is_empty())
+    }
+
     /// A photo or sticker, which the viewer shows.
     pub fn is_media(&self) -> bool {
         matches!(self.kind.as_str(), "image" | "sticker")
@@ -214,6 +227,7 @@ impl Msg {
         match self.kind.as_str() {
             "image" | "sticker" => [&self.file, &self.thumb].into_iter().find(|p| !p.is_empty()).map(String::as_str),
             "video" | "document" => Some(self.thumb.as_str()).filter(|p| !p.is_empty()),
+            "" if self.has_link_preview() => Some(self.thumb.as_str()).filter(|p| !p.is_empty()),
             _ => None,
         }
     }
@@ -224,6 +238,8 @@ pub const STATUS_PENDING: i8 = 0;
 pub const STATUS_DELIVERED: i8 = 2;
 pub const STATUS_READ: i8 = 3;
 
+// Events pass through once, so a large message variant costs nothing worth boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Event {
@@ -291,6 +307,18 @@ pub enum Event {
     Draft(DraftReq),
     /// An AI agent changes what Keely keeps for the user alone. `Command::LocalDone` answers it.
     Local(LocalReq),
+    /// The preview of a link as typed. `image` is its picture on disk, "" for none.
+    LinkPreview {
+        link: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        image: String,
+        #[serde(default)]
+        failed: bool,
+    },
     Error { text: String },
 }
 
@@ -301,7 +329,10 @@ pub enum Command {
     /// Shows chat `jid` without reading it: its messages stay unread here and on WhatsApp.
     Peek { jid: String },
     Focus { on: bool },
-    Send { jid: String, text: String, reply: String, mentions: Vec<Member> },
+    /// A `link` in `text` goes with its preview, "" for none.
+    Send { jid: String, text: String, reply: String, mentions: Vec<Member>, link: String },
+    /// Asks for the preview of a link as typed; `Event::LinkPreview` answers.
+    LinkPreview { link: String },
     Members { jid: String },
     SendFile { jid: String, path: String, text: String, reply: String, mentions: Vec<Member> },
     Download { jid: String, id: String },

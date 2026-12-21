@@ -41,6 +41,25 @@ func textProto(o core.Outgoing) *waE2E.Message {
 	return &waE2E.Message{Conversation: &o.Wire}
 }
 
+// linkProto is a text message carrying the preview of `link`. `up` is the uploaded wide
+// picture, nil for none.
+func linkProto(o core.Outgoing, link string, p *linkPreview, up *whatsmeow.UploadResponse, at time.Time) *waE2E.Message {
+	e := &waE2E.ExtendedTextMessage{Text: &o.Wire, MatchedText: &link, ContextInfo: contextProto(o),
+		PreviewType: waE2E.ExtendedTextMessage_NONE.Enum(), JPEGThumbnail: p.Thumb}
+	if p.Title != "" {
+		e.Title = &p.Title
+	}
+	if p.Description != "" {
+		e.Description = &p.Description
+	}
+	if up != nil {
+		e.ThumbnailDirectPath, e.ThumbnailSHA256, e.ThumbnailEncSHA256 = &up.DirectPath, up.FileSHA256, up.FileEncSHA256
+		e.MediaKey, e.MediaKeyTimestamp = up.MediaKey, proto.Int64(at.Unix())
+		e.ThumbnailWidth, e.ThumbnailHeight = proto.Uint32(uint32(p.W)), proto.Uint32(uint32(p.H))
+	}
+	return &waE2E.Message{ExtendedTextMessage: e}
+}
+
 // fileProto is a message with an uploaded file, and the file's own part, to keep for forwarding
 // and replies.
 func fileProto(o core.Outgoing, up whatsmeow.UploadResponse, mime string, thumb []byte) (*waE2E.Message, []byte) {

@@ -99,6 +99,9 @@ var migrations = []string{
 		PRIMARY KEY (rchat, rmsg, who)
 	)`,
 	// The pictures of people who write in groups, apart from the chats they may have.
+	`ALTER TABLE messages ADD COLUMN link TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN link_title TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE messages ADD COLUMN link_text TEXT NOT NULL DEFAULT ''`,
 	`CREATE TABLE IF NOT EXISTS faces (
 		jid TEXT PRIMARY KEY,
 		file TEXT NOT NULL DEFAULT '',
@@ -278,14 +281,15 @@ func (s *Store) englishLabels(ctx context.Context) error {
 }
 
 const msgCols = `id, from_me, ts, text, status, kind, w, h, file, thumb, edited, quote_id, quote_text, quote_from_me, forwarded,
-	quote_name, sender, sender_name, mentions, caption, size, mention_jids,
+	quote_name, sender, sender_name, mentions, caption, size, mention_jids, link, link_title, link_text,
 	COALESCE((SELECT group_concat(emoji || char(31) || who, char(30)) FROM (SELECT emoji, who FROM reactions WHERE rchat = chat AND rmsg = id ORDER BY rts)), '')`
 
 func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
 	var m Msg
 	var mentions, mentionJIDs, reacted string
 	err := row.Scan(&m.ID, &m.FromMe, &m.TS, &m.Text, &m.Status, &m.Kind, &m.W, &m.H, &m.File, &m.Thumb, &m.Edited,
-		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size, &mentionJIDs, &reacted)
+		&m.QuoteID, &m.QuoteText, &m.QuoteFromMe, &m.Forwarded, &m.QuoteName, &m.Sender, &m.SenderName, &mentions, &m.Caption, &m.Size, &mentionJIDs,
+		&m.Link, &m.LinkTitle, &m.LinkText, &reacted)
 	m.Reactions = core.Tally(core.ParseReacted(reacted))
 	if mentions != "" {
 		m.Mentions = strings.Split(mentions, "\n")
@@ -300,11 +304,12 @@ func scanMsg(row interface{ Scan(...any) error }) (Msg, error) {
 func (s *Store) Insert(ctx context.Context, chat string, m Msg) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO messages (chat, id, from_me, ts, text, status, kind, media, w, h, thumb, file,
-			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size, mention_jids)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			quote_id, quote_text, quote_from_me, forwarded, quote_name, sender, sender_name, mentions, caption, size, mention_jids,
+			link, link_title, link_text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		chat, m.ID, m.FromMe, m.TS, m.Text, m.Status, m.Kind, m.Media, m.W, m.H, m.Thumb, m.File,
 		m.QuoteID, m.QuoteText, m.QuoteFromMe, m.Forwarded, m.QuoteName, m.Sender, m.SenderName, strings.Join(m.Mentions, "\n"), m.Caption, m.Size,
-		strings.Join(m.MentionJIDs, "\n"))
+		strings.Join(m.MentionJIDs, "\n"), m.Link, m.LinkTitle, m.LinkText)
 	if err != nil {
 		return false, err
 	}
@@ -354,6 +359,15 @@ func (s *Store) Revoke(ctx context.Context, chat, id string) (*Msg, error) {
 func (s *Store) SetMedia(ctx context.Context, chat, id string, media []byte) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE messages SET media = ? WHERE chat = ? AND id = ?`, media, chat, id)
 	return err
+}
+
+// SetLink gives a message the link preview it was sent with, and its picture.
+func (s *Store) SetLink(ctx context.Context, chat string, m Msg) (*Msg, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET link = ?, link_title = ?, link_text = ?, thumb = ? WHERE chat = ? AND id = ?`,
+		m.Link, m.LinkTitle, m.LinkText, m.Thumb, chat, m.ID); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, chat, m.ID)
 }
 
 func (s *Store) SetFile(ctx context.Context, chat, id, file string) (*Msg, error) {

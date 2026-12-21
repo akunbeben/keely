@@ -16,7 +16,7 @@ import (
 // The core takes the world as arguments. An import that could reach it, or a look at the clock,
 // puts a decision back where it can't be tested.
 func TestCoreIsPure(t *testing.T) {
-	allowed := []string{"encoding/json", "errors", "fmt", "net/url", "path", "regexp", "slices", "strings", "time", "unicode", "unicode/utf8"}
+	allowed := []string{"encoding/json", "errors", "fmt", "html", "net/url", "path", "regexp", "slices", "strings", "time", "unicode", "unicode/utf8"}
 	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, 0)
 	if err != nil {
 		t.Fatal(err)

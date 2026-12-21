@@ -236,7 +236,12 @@ func contentOf(m *waE2E.Message) Msg {
 		return Msg{Text: t}
 	}
 	if e := m.GetExtendedTextMessage(); e != nil {
-		return Msg{Text: e.GetText()}
+		msg := Msg{Text: e.GetText()}
+		if e.GetMatchedText() != "" && (e.GetTitle() != "" || e.GetDescription() != "") {
+			msg = msg.WithLink(e.GetMatchedText(), core.LinkPage{Title: e.GetTitle(), Description: e.GetDescription()})
+			msg.Preview = e.GetJPEGThumbnail()
+		}
+		return msg
 	}
 	if img := m.GetImageMessage(); img != nil {
 		media, _ := proto.Marshal(img)

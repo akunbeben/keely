@@ -25,6 +25,8 @@ type command struct {
 	ID    string `json:"id"`
 	From  string `json:"from"`
 	Reply string `json:"reply"`
+	// A link as typed in the text: the preview to fetch, or to send with the text.
+	Link string `json:"link"`
 	// People tagged in a sent message: their JID, and the name the text shows after "@".
 	Mentions []member `json:"mentions"`
 	Path     string   `json:"path"`
@@ -65,7 +67,9 @@ func (b *Bridge) handle(c command) {
 			go cli.SendPresence(b.ctx, p)
 		}
 	case "send":
-		b.send(c.JID, c.Text, c.Reply, c.Mentions)
+		b.send(c.JID, c.Text, c.Reply, c.Link, c.Mentions)
+	case "link_preview":
+		go b.sendLinkPreview(c.Link)
 	case "send_file":
 		go b.sendFile(c)
 	case "fetch":
@@ -217,7 +221,8 @@ func (b *Bridge) groupMembers(ctx context.Context, jid types.JID) ([]member, err
 	return out, nil
 }
 
-func (b *Bridge) send(chat, text, reply string, mentions []member) {
+// send sends a text message. A `link` in it goes with its preview, when one loads.
+func (b *Bridge) send(chat, text, reply, link string, mentions []member) {
 	text = strings.TrimSpace(text)
 	cli := b.client()
 	jid, err := types.ParseJID(chat)
@@ -229,11 +234,37 @@ func (b *Bridge) send(chat, text, reply string, mentions []member) {
 		return
 	}
 	out := b.compose(core.Draft{ID: cli.GenerateMessageID(), Chat: chat, Text: text, Tags: mentions}, reply)
+	if !strings.Contains(out.Wire, link) {
+		link = ""
+	}
+	// The composer showed the preview, so it is usually ready: the bubble shows it at once.
+	p := b.cachedLink(link)
+	if p != nil {
+		b.giveLink(chat, &out.Msg, link, p)
+	}
 	if err := b.showOutgoing(chat, &out.Msg); err != nil {
 		b.fail(err.Error())
 		return
 	}
-	go b.deliver(cli, jid, out.Msg.ID, textProto(out))
+	go func() {
+		msg := textProto(out)
+		if link != "" && p == nil {
+			// Sent after a restart: the preview is fetched again.
+			var err error
+			if p, err = b.linkPreview(link); err != nil {
+				b.log.Warnf("link preview %s: %v", link, err)
+			} else {
+				b.giveLink(chat, &out.Msg, link, p)
+				if m, err := b.store.SetLink(b.ctx, chat, out.Msg); err == nil && m != nil {
+					b.emitMsg(chat, m)
+				}
+			}
+		}
+		if p != nil {
+			msg = b.withPreview(cli, out, link, p)
+		}
+		b.deliver(cli, jid, out.Msg.ID, msg)
+	}()
 }
 
 // compose puts a message together now, answering message `reply` if one is given.

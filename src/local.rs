@@ -59,6 +59,8 @@ pub struct Held {
     pub text: String,
     pub reply: String,
     pub mentions: Vec<Member>,
+    /// The link it sends with its preview, "" for none.
+    pub link: String,
 }
 
 /// What the chat list shows.

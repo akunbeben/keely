@@ -246,7 +246,7 @@ impl State {
     }
 
     fn deliver(&mut self, h: Held) {
-        self.send(crate::bridge::Command::Send { jid: h.jid, text: h.text, reply: h.reply, mentions: h.mentions });
+        self.send(crate::bridge::Command::Send { jid: h.jid, text: h.text, reply: h.reply, mentions: h.mentions, link: h.link });
     }
 
     /// Sends the held message now: its moment passed, or something else is about to be sent

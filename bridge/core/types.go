@@ -60,6 +60,11 @@ type Msg struct {
 	MentionJIDs []string `json:"-"`
 	// The emoji under it, counted.
 	Reactions []Reaction `json:"reactions,omitempty"`
+	// The link preview a text carries: the link as typed, and its page's title and
+	// description. Thumb is its picture.
+	Link      string `json:"link,omitempty"`
+	LinkTitle string `json:"link_title,omitempty"`
+	LinkText  string `json:"link_text,omitempty"`
 
 	Media   []byte `json:"-"` // the media's details as WhatsApp gave them, to download it later
 	Preview []byte `json:"-"` // the small picture WhatsApp embeds in the message

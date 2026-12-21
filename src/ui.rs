@@ -963,6 +963,7 @@ fn conversation(s: &State, cx: &mut Cx<State>, p: &Pal) -> El {
         .child(crate::attach::tray(s, p))
         .child(crate::schedule::strip(s, p))
         .child(extra.unwrap_or_else(el))
+        .child(crate::linkcard::card(s, p))
         .child(crate::schedule::bar(s, p))
         .child(held_strip(s, p))
         .child(composer)
@@ -1268,13 +1269,33 @@ pub fn peek(s: &mut State, key: &str, on: bool) {
     }
 }
 
+/// The preview a text carries, as WhatsApp shows it: picture, title, description and site. A
+/// press opens the link.
+fn link_preview(m: &Msg, photo: Option<(&rune::Image, bool)>, p: &Pal) -> El {
+    let mut lines = col().grow(1.0).shrink().px(10.0).py(8.0).gap(2.0);
+    if !m.link_title.is_empty() {
+        lines = lines.child(text(m.link_title.clone()).font(ty::NAME).color(p.bubble_text).max_lines(2));
+    }
+    if !m.link_text.is_empty() {
+        lines = lines.child(text(m.link_text.clone()).font(ty::PREVIEW).color(p.bubble_text.alpha(0.7)).max_lines(2));
+    }
+    lines = lines.child(text(crate::linkcard::host(&m.link).to_owned()).font(ty::META).color(p.bubble_text.alpha(0.5)).truncate());
+    let mut card = row().key(format!("link/{}", m.id)).role("link").label(m.link.clone()).w(300.0).max_w_full().radius(8.0).clip_rounded(8.0)
+        .fill(p.bubble_text.alpha(0.07)).cursor(rune::Cursor::Pointer);
+    if let Some((img, true)) = photo {
+        card = card.child(el().size(76.0, 76.0).pixels_fit(img.pixels(), SurfaceFit::Fill));
+    }
+    let link = m.link.clone();
+    card.child(lines).on_press(move |s: &mut State, tx: &mut Tx| s.open_link(&link, tx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&rune::Image, bool)>, contact: &str, hidden: bool, sensor: bool, simple: bool, sender_pic: Option<bool>, face: Option<&rune::Image>, asking: bool, voice: (Option<crate::voice::Progress>, bool), kept: (bool, bool), stir: Stir, p: &Pal) -> El {
     let ready = photo.is_some_and(|(_, r)| r);
     let face_ready = face.is_some_and(|f| f.is_ready());
     memo(
         format!("msg/{}", m.id),
-        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, face_ready, asking, voice, kept, stir))),
+        ((&m.id, &m.text, &m.kind, &m.file, &m.thumb, m.status, m.ts, m.edited, m.from_me), (&m.quote_text, m.quote_from_me, m.forwarded, &m.quote_name, &m.sender_name, &m.mentions, &m.reactions, &m.caption, (&m.link, &m.link_title, &m.link_text)), (idx, joined, selected, ready, p.key, contact, hidden, sensor, simple, (sender_pic, face_ready, asking, voice, kept, stir))),
         || {
             let fill = if m.from_me { p.bubble_out } else { p.bubble_in };
             // A flash lights the bubble, then fades back.
@@ -1424,7 +1445,11 @@ fn bubble(m: &Msg, idx: usize, joined: bool, selected: bool, photo: Option<(&run
                     let body = body_text(m, mw, p);
                     // Text takes a press for itself, to select it: it picks the message too.
                     let body = if simple { body } else { body.on_pressing_change(move |s: &mut State, on, _: &mut Tx| if on { s.msel = Some(idx) }) };
-                    b = b.fill(fill).pl(10.0).pr(9.0).pt(6.0).pb(7.0).child(body);
+                    b = if m.has_link_preview() {
+                        b.fill(fill).padding(4.0).child(link_preview(m, photo, p)).child(el().w(300.0).max_w_full().px(6.0).pt(5.0).pb(3.0).child(body.w_full()))
+                    } else {
+                        b.fill(fill).pl(10.0).pr(9.0).pt(6.0).pb(7.0).child(body)
+                    };
                 }
             }
             if pinned_meta {

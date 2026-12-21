@@ -15,6 +15,7 @@ mod format;
 mod help;
 mod icons;
 mod keys;
+mod linkcard;
 mod local;
 mod login;
 mod menus;
@@ -214,6 +215,10 @@ pub struct State {
     pub picking: Option<composer::Forward>,
     /// The message the draft edits.
     pub editing: Option<String>,
+    /// The preview of the draft's link.
+    pub link: Option<linkcard::LinkCard>,
+    /// The link whose preview was closed, while the draft keeps it.
+    pub link_off: Option<String>,
     /// The list shows archived chats instead of the others.
     pub archived_view: bool,
     /// Sensor mode, for sharing the screen: names stay, numbers are masked, and message text,
@@ -328,6 +333,8 @@ impl Default for State {
             thumbs: HashMap::new(),
             downloading: std::collections::HashSet::new(),
             editing: None,
+            link: None,
+            link_off: None,
             archived_view: false,
             sensor: false,
             peek: None,
@@ -1110,9 +1117,10 @@ impl State {
             }
             None => {
                 let reply = self.reply.take().unwrap_or_default();
+                let link = self.link_to_send(&text);
                 let mut text = text;
                 let mentions = self.take_tags(&mut text);
-                self.send_text(local::Held { jid, text, reply, mentions }, tx);
+                self.send_text(local::Held { jid, text, reply, mentions, link }, tx);
             }
         }
         self.draft.clear();
@@ -1360,6 +1368,9 @@ impl State {
             Event::ThemeFailed { text } => self.theme_failed(text, tx),
             Event::Draft(req) => self.agent_draft(req, tx),
             Event::Local(req) => self.agent_local(req, tx),
+            Event::LinkPreview { link, title, description, image, failed } => {
+                self.link_loaded(&link, title, description, &image, failed);
+            }
             Event::Error { text } => {
                 self.checking = false;
                 self.notify(text, tx);
@@ -1471,6 +1482,51 @@ mod tests {
     fn app() -> rune::Runtime<State> {
         let state = State { conn: Conn::Ready, linked: true, ..State::default() };
         rune::Runtime::new(state, ui::view, (1080.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[test]
+    fn a_message_shows_the_link_preview_it_carries() {
+        let mut rt = vim_app();
+        rt.update(|s, _| {
+            s.messages[0].text = "cek www.a.id".into();
+            s.messages[0].link = "www.a.id".into();
+            s.messages[0].link_title = "Judul halaman".into();
+        });
+        rt.frame(1.0 / 60.0);
+        // The bubble shows the card, and a press on it opens the link.
+        rt.click("link/m1");
+        assert_eq!(rt.take_url_requests(), ["https://www.a.id"]);
+    }
+
+    #[test]
+    fn a_typed_link_shows_its_preview_and_sends_with_it() {
+        let mut rt = app();
+        rt.update(|s, tx| {
+            s.open_chat("1@s.whatsapp.net".into(), "Budi".into(), true, tx);
+            s.draft.replace_text("cek https://a.id/x ya");
+            assert!(s.tick_link(tx) && s.link.as_ref().is_some_and(|c| c.link == "https://a.id/x"));
+            // A failed load offers another try.
+            s.link_loaded("https://a.id/x", String::new(), String::new(), "", true);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("link-retry");
+        rt.update(|s, tx| {
+            assert_eq!(s.link.as_ref().map(|c| c.stage.clone()), Some(linkcard::Stage::Loading));
+            s.link_loaded("https://a.id/x", "Post".into(), "About it".into(), "", false);
+            s.send_draft(tx);
+            assert_eq!(s.held.as_ref().map(|(h, _)| h.link.as_str()), Some("https://a.id/x"));
+            s.tick_link(tx);
+            assert!(s.link.is_none(), "the sent draft takes its preview along");
+            // A closed preview sends the text alone, and stays closed while the link stays.
+            s.draft.replace_text("lagi https://a.id/x");
+            s.tick_link(tx);
+            s.link_loaded("https://a.id/x", "Post".into(), String::new(), "", false);
+            s.close_link();
+            s.tick_link(tx);
+            assert!(s.link.is_none());
+            s.send_draft(tx);
+            assert_eq!(s.held.as_ref().map(|(h, _)| h.link.as_str()), Some(""));
+        });
     }
 
     #[test]
@@ -2351,10 +2407,12 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed |= s.tick_voice(tx);
     changed |= s.tick_search();
     changed |= s.tick_held(tx);
+    changed |= s.tick_link(tx);
     changed |= s.tick_motion(tx);
     let ready = s.imgs.values().chain(s.avatars.values()).filter(|i| i.is_ready()).count()
         + s.thumbs.values().filter(|t| t.image().is_some()).count()
-        + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize;
+        + s.viewer.as_ref().and_then(|v| v.image.as_ref()).is_some_and(Image::is_ready) as usize
+        + s.link_img_ready() as usize;
     if ready != s.ready {
         s.ready = ready;
         changed = true;

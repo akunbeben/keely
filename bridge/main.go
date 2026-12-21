@@ -77,6 +77,8 @@ type Bridge struct {
 	// Requests to change local.json that the UI hasn't answered, by id.
 	localWait map[string]chan string
 
+	links map[string]*linkPreview // link previews fetched this run, by address (under mu)
+
 	testMembers []member // tests only: every group's members, in place of asking WhatsApp
 }
 
