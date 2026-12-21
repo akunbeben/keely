@@ -194,6 +194,8 @@ pub struct State {
     pub marks: std::collections::BTreeSet<String>,
     /// A sent text message and when it really goes: until then it can be taken back.
     pub held: Option<(local::Held, Instant)>,
+    /// When Enter last sent or was pressed on the empty composer, to tell a double Enter.
+    pub last_enter: Option<Instant>,
     /// The open chat is only looked at: its messages stay unread until the user types or says so.
     pub peeking: bool,
     /// The chat open before this one, to switch back to.
@@ -305,6 +307,7 @@ impl Default for State {
             gallery: Vec::new(),
             marks: std::collections::BTreeSet::new(),
             held: None,
+            last_enter: None,
             peeking: false,
             last_chat: None,
             contacts: Vec::new(),
@@ -1082,11 +1085,14 @@ impl State {
             return;
         }
         if text.is_empty() {
-            // A double Enter sends the waiting message now.
-            let sent_at = |at: &Instant| *at - organize::UNDO_FOR;
-            let double = self.held.as_ref().is_some_and(|(h, at)| h.jid == open.jid && sent_at(at).elapsed() < organize::DOUBLE_ENTER);
-            if double && self.editing.is_none() {
+            // While a message waits, a double Enter on the empty composer sends it now.
+            let waiting = self.held.as_ref().is_some_and(|(h, _)| h.jid == open.jid) && self.editing.is_none();
+            let now = Instant::now();
+            if waiting && organize::is_double_enter(self.last_enter, now) {
                 self.flush_held(tx);
+                self.last_enter = None;
+            } else {
+                self.last_enter = waiting.then_some(now);
             }
             return;
         }
@@ -2058,6 +2064,23 @@ mod tests {
     }
 
     #[test]
+    fn a_double_enter_sends_the_waiting_message_now() {
+        let mut rt = vim_app();
+        rt.update(|s, tx| {
+            s.insert_composer(tx);
+            s.draft.replace_text("halo");
+        });
+        rt.frame(1.0 / 60.0);
+        let enter = || rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::NONE };
+        rt.key(enter());
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| assert!(s.held.is_some() && s.draft.text.is_empty()));
+        rt.key(enter());
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| assert!(s.held.is_none() && s.local.outbox.is_empty()));
+    }
+
+    #[test]
     fn a_sent_message_can_be_taken_back() {
         let mut rt = vim_app();
         rt.update(|s, tx| {
@@ -2075,14 +2098,10 @@ mod tests {
             s.draft.replace_text("lagi");
             s.send_draft(tx);
             assert_eq!(s.held.as_ref().map(|(h, _)| h.text.as_str()), Some("lagi"));
-            // A late second Enter does nothing; a double Enter sends it now.
-            if let Some((_, at)) = s.held.as_mut() {
-                *at -= organize::DOUBLE_ENTER;
-            }
+            // A single Enter later on does nothing; a double Enter sends it now.
+            s.last_enter = s.last_enter.map(|t| t - organize::DOUBLE_ENTER);
             s.send_draft(tx);
             assert!(s.held.is_some());
-            s.draft.replace_text("lagi");
-            s.send_draft(tx);
             s.send_draft(tx);
             assert!(s.held.is_none() && s.local.outbox.is_empty());
             // Turned off, a message goes at once.

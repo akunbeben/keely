@@ -10,8 +10,13 @@ use crate::{Pane, State, format};
 
 /// How long a sent message waits, so it can be taken back.
 pub const UNDO_FOR: Duration = Duration::from_secs(5);
-/// A second Enter this soon after sending sends the waiting message at once.
+/// Two Enters this close together send the waiting message at once.
 pub const DOUBLE_ENTER: Duration = Duration::from_millis(400);
+
+/// Whether an Enter at `now` follows the one at `prev` closely enough to be a double Enter.
+pub fn is_double_enter(prev: Option<Instant>, now: Instant) -> bool {
+    prev.is_some_and(|p| now.saturating_duration_since(p) < DOUBLE_ENTER)
+}
 /// How often the bar of a held message redraws while it runs down.
 const HELD_FRAME: Duration = Duration::from_millis(33);
 
@@ -232,6 +237,8 @@ impl State {
         if self.local.no_undo {
             return self.deliver(held);
         }
+        // The Enter that sent it can start a double Enter.
+        self.last_enter = Some(Instant::now());
         self.local.outbox = vec![held.clone()];
         self.save_local(tx);
         self.held = Some((held, Instant::now() + UNDO_FOR));
